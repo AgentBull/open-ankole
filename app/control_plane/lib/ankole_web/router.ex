@@ -421,6 +421,10 @@ defmodule AnkoleWeb.Router do
           SignalBindingController,
           :update_binding
 
+    post "/agents/:agent_uid/signal-bindings/:binding_name/check-connection",
+         SignalBindingController,
+         :check_connection
+
     delete "/agents/:agent_uid/signal-bindings/:binding_name",
            SignalBindingController,
            :delete

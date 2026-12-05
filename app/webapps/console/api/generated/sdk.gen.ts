@@ -447,6 +447,9 @@ import type {
   AnkoleWebSignalBindingControllerAdaptersData,
   AnkoleWebSignalBindingControllerAdaptersErrors,
   AnkoleWebSignalBindingControllerAdaptersResponses,
+  AnkoleWebSignalBindingControllerCheckConnectionData,
+  AnkoleWebSignalBindingControllerCheckConnectionErrors,
+  AnkoleWebSignalBindingControllerCheckConnectionResponses,
   AnkoleWebSignalBindingControllerDeleteData,
   AnkoleWebSignalBindingControllerDeleteErrors,
   AnkoleWebSignalBindingControllerDeleteResponses,
@@ -3505,6 +3508,32 @@ export const ankoleWebSignalBindingControllerPutBinding = <ThrowOnError extends 
       'Content-Type': 'application/json',
       ...options.headers
     }
+  })
+
+/**
+ * Check a saved signal binding against its provider and live connection
+ */
+export const ankoleWebSignalBindingControllerCheckConnection = <ThrowOnError extends boolean = false>(
+  options: Options<AnkoleWebSignalBindingControllerCheckConnectionData, ThrowOnError>
+): RequestResult<
+  AnkoleWebSignalBindingControllerCheckConnectionResponses,
+  AnkoleWebSignalBindingControllerCheckConnectionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AnkoleWebSignalBindingControllerCheckConnectionResponses,
+    AnkoleWebSignalBindingControllerCheckConnectionErrors,
+    ThrowOnError
+  >({
+    security: [
+      {
+        key: 'consoleBearer',
+        scheme: 'bearer',
+        type: 'http'
+      }
+    ],
+    url: '/api/v1/agents/{agent_uid}/signal-bindings/{binding_name}/check-connection',
+    ...options
   })
 
 /**

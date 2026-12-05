@@ -1758,6 +1758,7 @@ defmodule AnkoleWeb.Schemas.ConsoleAPI do
           },
           plugin_id: %Schema{type: :string, nullable: true},
           display_name: LocalizedText,
+          supports_connection_check: %Schema{type: :boolean},
           fields: %Schema{type: :array, items: SignalAdapterField},
           group_message_mode_field: SignalAdapterField,
           unmatched_sender_policy_field: SignalAdapterField
@@ -2288,6 +2289,43 @@ defmodule AnkoleWeb.Schemas.ConsoleAPI do
           signal_binding: SignalBindingItem
         },
         required: [:signal_binding],
+        additionalProperties: false
+      },
+      struct?: false
+    )
+  end
+
+  defmodule SignalConnectionCheckResponse do
+    @moduledoc false
+
+    require OpenAPISpex
+
+    OpenAPISpex.schema(
+      %{
+        title: "SignalConnectionCheckResponse",
+        type: :object,
+        properties: %{
+          bot_status: %Schema{
+            type: :string,
+            enum:
+              ~w(active not_installed disabled not_enabled upgrade_pending license_expired plan_unavailable credentials_rejected unavailable)
+          },
+          bot_name: %Schema{type: :string, nullable: true},
+          bot_open_id: %Schema{type: :string, nullable: true},
+          connection_status: %Schema{
+            type: :string,
+            enum:
+              ~w(connected upgrading disconnected binding_disabled binding_unavailable unavailable)
+          },
+          missing_scopes: %Schema{
+            type: :array,
+            items: %Schema{type: :string},
+            nullable: true,
+            description:
+              "Ungranted permissions for this binding. Null means they could not be checked."
+          }
+        },
+        required: [:bot_status, :bot_name, :bot_open_id, :connection_status, :missing_scopes],
         additionalProperties: false
       },
       struct?: false

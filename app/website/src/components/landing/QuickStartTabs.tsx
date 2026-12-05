@@ -2,8 +2,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@ankole/uikit/componen
 import { RiArrowRightLine, RiCheckLine, RiFileCopyLine } from '@remixicon/react'
 import { useState } from 'react'
 
-const SOURCE_COMMANDS = `git clone https://github.com/AgentBull/ankole.git
-cd ankole
+const SOURCE_COMMANDS = `git clone https://github.com/AgentBull/open-ankole.git
+cd open-ankole
 bash tools/devkit/scripts/env-setup.sh
 # Open a new terminal, then return to the repository root.
 bun install
@@ -12,8 +12,8 @@ bun run services:status
 bun run control-plane:setup
 bun dev`
 
-const DOCKER_COMMANDS = `git clone https://github.com/AgentBull/ankole.git
-cd ankole/tools/deploy/docker-compose
+const DOCKER_COMMANDS = `git clone https://github.com/AgentBull/open-ankole.git
+cd open-ankole/tools/deploy/docker-compose
 cp .env.example .env
 chmod 600 .env
 # Fill the required values in .env, then:

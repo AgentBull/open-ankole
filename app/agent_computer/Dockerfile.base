@@ -5,7 +5,7 @@ ARG MYSQL_VERSION=9.7.2
 # versioned official image as the source, and copy only the client executable.
 FROM mysql:${MYSQL_VERSION} AS mysql-client-source
 
-FROM oven/bun:1.4.4
+FROM oven/bun:1.4.5
 
 WORKDIR /repo
 
@@ -20,7 +20,7 @@ ARG POSTGRESQL_CLIENT_COMMON_VERSION=293.pgdg13+1
 ARG POSTGRESQL_CLIENT_VERSION=18.4
 ARG POSTGRESQL_MAJOR=18
 ARG POSTGRESQL_PACKAGE_VERSION=18.4-1.pgdg13+1
-ARG RUST_TOOLCHAIN=1.99.1
+ARG RUST_TOOLCHAIN=1.100.0
 ARG CODEX_VERSION=0.158.0
 ARG MCPORTER_VERSION=0.14.1
 ARG OFFICECLI_VERSION=v1.0.159
@@ -372,7 +372,7 @@ RUN set -eux; \
     -o "/tmp/${clickhouse_client}"; \
   curl -fsSL --retry 5 --retry-all-errors "${clickhouse_base_url}/${clickhouse_common}" \
     -o "/tmp/${clickhouse_common}"; \
-  postgresql_base_url=https://apt.postgresql.org/pub/repos/apt; \
+  postgresql_base_url=https://apt-archive.postgresql.org/pub/repos/apt; \
   libpq_package="libpq5_${POSTGRESQL_PACKAGE_VERSION}_${package_arch}.deb"; \
   postgresql_client="postgresql-client-${POSTGRESQL_MAJOR}_${POSTGRESQL_PACKAGE_VERSION}_${package_arch}.deb"; \
   postgresql_client_common="postgresql-client-common_${POSTGRESQL_CLIENT_COMMON_VERSION}_all.deb"; \

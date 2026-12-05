@@ -7,12 +7,12 @@ order: 321
 
 Contributing to OpenAnkole means reading two documents before the first edit, and following the path they define. This page is the map: it points at the authoritative sources, names the path through them, and stops short of duplicating either. If this page and a source document disagree, the source document is right.
 
-The decisive property, stated up front: OpenAnkole's contribution rules are not optional conventions — they are enforced by the project's review process and by the changelog rule that gates every commit. A contribution that skips [`AGENTS.md`](https://github.com/AgentBull/ankole/blob/main/AGENTS.md) or [`CONTRIBUTING.md`](https://github.com/AgentBull/ankole/blob/main/CONTRIBUTING.md) will be asked to go back and read them. Read them first.
+The decisive property, stated up front: OpenAnkole's contribution rules are not optional conventions — they are enforced by the project's review process and by the changelog rule that gates every commit. A contribution that skips [`AGENTS.md`](https://github.com/AgentBull/open-ankole/blob/main/AGENTS.md) or [`CONTRIBUTING.md`](https://github.com/AgentBull/open-ankole/blob/main/CONTRIBUTING.md) will be asked to go back and read them. Read them first.
 
 ## The two documents that own the rules
 
-- **[`AGENTS.md`](https://github.com/AgentBull/ankole/blob/main/AGENTS.md)** — the project-wide rules: scope and authorization, the changelog-as-version-unit rule, core discipline (smallest correct change, worse-is-better), the design priorities (simplicity > correctness > consistency > completeness), objective fidelity, and the subsystem boundaries. This is the document that decides *how* to make a change.
-- **[`CONTRIBUTING.md`](https://github.com/AgentBull/ankole/blob/main/CONTRIBUTING.md)** — the contribution path: the six-step local setup, the Feishu end-to-end acceptance, the troubleshooting order, the repository map, the quality gates, the changelog and PR steps. This is the document that decides *what to do* to land a change.
+- **[`AGENTS.md`](https://github.com/AgentBull/open-ankole/blob/main/AGENTS.md)** — the project-wide rules: scope and authorization, the changelog-as-version-unit rule, core discipline (smallest correct change, worse-is-better), the design priorities (simplicity > correctness > consistency > completeness), objective fidelity, and the subsystem boundaries. This is the document that decides *how* to make a change.
+- **[`CONTRIBUTING.md`](https://github.com/AgentBull/open-ankole/blob/main/CONTRIBUTING.md)** — the contribution path: the six-step local setup, the Feishu end-to-end acceptance, the troubleshooting order, the repository map, the quality gates, the changelog and PR steps. This is the document that decides *what to do* to land a change.
 
 Both are the source of truth for their domain. This guide and the rest of the docs link to them; nothing here overrides them.
 
@@ -27,7 +27,7 @@ Both are the source of truth for their domain. This guide and the rest of the do
 5. **Complete first-time product setup** — activate, create the Feishu test app, configure OIDC, configure the runtime in the Console.
 6. **Prove the end-to-end path** — a real Feishu message reaches the agent and returns the expected reply.
 
-The setup is not done when the page opens. It is done when a real message round-trips. See [Quick start](../quickstart/) for the short path and [`CONTRIBUTING.md`](https://github.com/AgentBull/ankole/blob/main/CONTRIBUTING.md) for the full acceptance.
+The setup is not done when the page opens. It is done when a real message round-trips. See [Quick start](../quickstart/) for the short path and [`CONTRIBUTING.md`](https://github.com/AgentBull/open-ankole/blob/main/CONTRIBUTING.md) for the full acceptance.
 
 ## How to make the change
 
@@ -73,7 +73,7 @@ It is not a substitute for the two documents — it is the doorway to them. It i
 
 ## Next steps
 
-- Read [`AGENTS.md`](https://github.com/AgentBull/ankole/blob/main/AGENTS.md) before the first edit.
-- Follow [`CONTRIBUTING.md`](https://github.com/AgentBull/ankole/blob/main/CONTRIBUTING.md) for setup and acceptance.
+- Read [`AGENTS.md`](https://github.com/AgentBull/open-ankole/blob/main/AGENTS.md) before the first edit.
+- Follow [`CONTRIBUTING.md`](https://github.com/AgentBull/open-ankole/blob/main/CONTRIBUTING.md) for setup and acceptance.
 - Use the [kit CLI reference](../kit-cli/) for the devkit commands.
 - Read the [architecture overview](../architecture/) to understand the subsystem boundaries a change crosses.

@@ -5,9 +5,9 @@ section: Getting started
 order: 1
 ---
 
-**OpenAnkole is the open source Agent Harness with a Company Brain. It includes an enterprise bot that you can run in place of Claude Tag.**
+**OpenAnkole is a self-hosted, open-source alternative to Claude Tag.** Its Agents use Company Brain to answer questions and carry out work in the chat tools your team already uses. [Self-host OpenAnkole](../quickstart/)
 
-Ankole.AI, the hosted Agent OS, is at [https://ankole.ai/](https://ankole.ai/). Ankole.AI is closed-source SaaS. A team can change Base, Doc, and Applet while work is in progress. That is malleable software.
+Ankole.AI is a separate, hosted, closed-source Agent OS. Teams use it to work with Agents in a shared workspace where they can update Bases, Docs, and Applets as the work progresses. [Explore Ankole.AI](https://ankole.ai/)
 
 Durable Agents use shared company knowledge, live signals, enterprise authority, Agent Computer workers, and persistent execution across company work.
 

@@ -572,7 +572,14 @@ defmodule Ankole.AIGateway.ToolSearch.StreamLoop do
              {:ok, loop, [{call_item, loaded} | executed],
               [downstream_output | downstream_outputs]}}
           else
-            {:error, reason} -> {:halt, {:error, reason}}
+            {:error, {:unknown_tool_search_path, path}} ->
+              downstream_output = ToolSearch.downstream_unknown_path_output(call_item, path)
+
+              {:cont,
+               {:ok, loop, [{call_item, []} | executed], [downstream_output | downstream_outputs]}}
+
+            {:error, reason} ->
+              {:halt, {:error, reason}}
           end
         end
       )

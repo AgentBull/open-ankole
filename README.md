@@ -1,31 +1,15 @@
-# OpenAnkole, the enterprise Agent Harness with a Company Brain
+# OpenAnkole
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-red.svg?logo=apache&label=License)](LICENSE)
 ![Status](https://img.shields.io/badge/status-mvp_early_production-yellow)
 ![Runtime](https://img.shields.io/badge/runtime-Bun%20%2B%20Phoenix%2FOTP%20%2B%20Rust-blue)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/AgentBull/ankole)
 
+**OpenAnkole is a self-hosted, open-source alternative to Claude Tag.** Mention your Agent in Slack, Teams, or Feishu to find out what your team decided, trace the answer to its source, or draft a follow-up. You choose the model and host the control plane, Workers, and stored data. [Self-host OpenAnkole](https://ankole.agentbull.com/en-US/docs/quickstart/)
+
+**For work that needs a shared workspace, we build Ankole.AI**, a separate, hosted, closed-source Agent OS. During a supplier review, your team can track candidates in a Base, revise the recommendation in a Doc, and adapt the review workflow in an Applet as the work progresses. [Explore Ankole.AI](https://ankole.ai/)
+
 [Why OpenAnkole](#why-openankole) · [Company Brain](#company-brain) · [Decision work](#decision-work) · [Enterprise runtime](#enterprise-runtime) · [Architecture](#architecture) · [Current status](#current-status) · [Development](#development)
-
-OpenAnkole is the open source Agent Harness in this repository.
-Company knowledge, live signals, permissions, tools, and observed results become the context that an Agent uses to make a decision and to show its evidence.
-OpenAnkole includes an enterprise bot that you can run in place of Claude Tag.
-You host the control plane, the workers, and the data.
-
-Use Ankole.AI at [https://ankole.ai/](https://ankole.ai/) for the hosted Agent OS.
-Ankole.AI is closed-source SaaS.
-In Ankole.AI, a team can change Base, Doc, and Applet while work is in progress.
-That is malleable software.
-
-**Give your company a Brain and every Agent better judgment.**
-
-Company Brain gives durable Agents shared knowledge. The Harness applies enterprise authority and carries work across model calls.
-
-A model can reason only over the context it receives. OpenAnkole selects the relevant facts and capabilities, enforces authority, preserves work through failure, and records results for later decisions.
-
-OpenAnkole runs on infrastructure that the company controls. Identity, context, credentials, artifacts, audit records, and execution stay in that environment.
-
-The Harness gives each model call continuity, authority, durable state, and feedback from results.
 
 ## Why OpenAnkole
 
@@ -173,7 +157,7 @@ OpenAnkole defaults to Bun for workspace scripts and Elixir/Phoenix for the cont
 For a first local setup, copy this single prompt into a coding agent:
 
 ```text
-Read https://github.com/AgentBull/ankole/blob/main/CONTRIBUTING.md in full, then guide me through a complete local OpenAnkole setup and its documented verification from entry to result. Treat that guide as the source of truth. Perform and verify every safe reversible step. Pause for actions that require a human account, secret, OAuth flow, or approval for a destructive step. Declare completion only after its success criteria pass.
+Read https://github.com/AgentBull/open-ankole/blob/main/CONTRIBUTING.md in full, then guide me through a complete local OpenAnkole setup and its documented verification from entry to result. Treat that guide as the source of truth. Perform and verify every safe reversible step. Pause for actions that require a human account, secret, OAuth flow, or approval for a destructive step. Declare completion only after its success criteria pass.
 ```
 
 ```shell

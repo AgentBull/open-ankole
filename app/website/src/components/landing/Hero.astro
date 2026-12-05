@@ -1,7 +1,7 @@
 ---
 import { buttonVariants } from '@ankole/uikit/components/button'
-import { RiArrowRightLine, RiGithubFill } from '@remixicon/react'
-import { ANKOLE_AI_URL, GITHUB_URL } from '../../consts'
+import { RiArrowRightLine, RiArrowRightUpLine } from '@remixicon/react'
+import { ANKOLE_AI_URL } from '../../consts'
 import type { Locale } from '../../i18n/config'
 import { localePath, t } from '../../i18n/utils'
 import HeroThread from './HeroThread.astro'
@@ -59,34 +59,21 @@ const CLAIMS = ['ha', 'memory', 'research', 'license'].map(key => t(lang, `hero.
 					{t(lang, 'hero.subtitle')}
 				</p>
 
-				<p class="mt-4 max-w-lg text-sm leading-7 text-fg-secondary">
-					<a
-						href={ANKOLE_AI_URL}
-						target="_blank"
-						rel="noreferrer"
-						class="font-medium text-fg-primary underline decoration-brand-60 underline-offset-4 dark:decoration-brand-40"
-					>
-						{t(lang, 'hero.ankoleAi.link')}
-					</a>
-					{' '}
-					{t(lang, 'hero.ankoleAi.body')}
-				</p>
-
-				<div class="mt-10 flex flex-wrap items-center gap-3">
+			<div class="mt-8 flex flex-wrap items-center gap-3">
 					<a href={localePath(lang, 'docs/quickstart')} class={buttonVariants()}>
 						{t(lang, 'hero.cta.primary')}
 						<RiArrowRightLine data-icon="inline-end" />
 					</a>
-					<a
-						href={GITHUB_URL}
-						target="_blank"
-						rel="noreferrer"
-						class={buttonVariants({ variant: 'outline' })}
-					>
-						<RiGithubFill data-icon="inline-start" />
+				<a href={ANKOLE_AI_URL} class={buttonVariants({ variant: 'outline' })}>
 						{t(lang, 'hero.cta.secondary')}
+					<RiArrowRightUpLine data-icon="inline-end" aria-hidden="true" />
 					</a>
 				</div>
+
+			<div class="mt-8 max-w-lg border-s-2 border-brand-60 bg-page/65 py-3 pe-4 ps-4 dark:border-brand-40">
+				<h2 class="text-sm font-semibold text-fg-primary">{t(lang, 'hero.ankoleAi.title')}</h2>
+				<p class="mt-1 text-sm leading-6 text-fg-secondary">{t(lang, 'hero.ankoleAi.body')}</p>
+			</div>
 			</div>
 
 			<div class="lg:mt-20">

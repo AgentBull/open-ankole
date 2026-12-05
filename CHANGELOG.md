@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 1.8.0 (2026-12-05)
+
+- Check a saved Feishu or Lark routing rule in the Console. See the bot's identity and activation, whether its chat connection is online, and which chat permissions the app needs for its group message mode. OpenAnkole also restores long connections without acting on stale timers or resetting the retry count before the handshake succeeds.
+- Agents can correct an unknown Tool Search path and continue the same response. Company Brain leaves time-expired facts out of entity cards and lets Agents record them again as current without losing history.
+- Empty PostgreSQL databases now install the vector extension before the search extension. Worker builds fetch their pinned PostgreSQL client packages from the official archive. Source builds and released Workers use the same base image. Updated the Bun, Elixir, Rust, Phoenix, Ecto, Postgrex, Playwright, Vite, and Astro dependencies used to build or run OpenAnkole.
+- The README and website show two paths for teams. Self-host OpenAnkole in your existing chat tools, or explore the shared workspace in the hosted Ankole.AI product.
+
 ## Version 1.7.2 (2026-11-23)
 
 - Keep agent system prompts and tool declarations byte-identical across main, ambient, and scheduled turns for prompt caching by placing `<ambient_route>` and scheduled-reply directives in the turn user message and enforcing ambient tool and Brain route boundaries at runtime, while placing the ambient recognizer's static policy before agent identity and `current_time` at the end of its user prompt.

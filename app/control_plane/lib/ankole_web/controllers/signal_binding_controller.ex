@@ -23,6 +23,7 @@ defmodule AnkoleWeb.SignalBindingController do
   alias AnkoleWeb.Schemas.ConsoleAPI.SignalBindingWriteRequest
   alias AnkoleWeb.Schemas.ConsoleAPI.SignalChannelStandingOrdersResponse
   alias AnkoleWeb.Schemas.ConsoleAPI.SignalChannelStandingOrdersWriteRequest
+  alias AnkoleWeb.Schemas.ConsoleAPI.SignalConnectionCheckResponse
   alias AnkoleWeb.Schemas.ConsoleAPI.SignalDeliveryRequeueRequest
   alias AnkoleWeb.Schemas.ConsoleAPI.SignalDeliveryRequeueResponse
 
@@ -65,6 +66,23 @@ defmodule AnkoleWeb.SignalBindingController do
       unauthorized: {"Unauthorized", "application/json", ErrorEnvelope},
       forbidden: {"Forbidden", "application/json", ErrorEnvelope},
       not_found: {"Not found", "application/json", ErrorEnvelope},
+      service_unavailable: {"Adapter registry unavailable", "application/json", ErrorEnvelope}
+    ]
+  )
+
+  operation(:check_connection,
+    summary: "Check a saved signal binding against its provider and live connection",
+    parameters: [
+      agent_uid: [in: :path, type: :string, required: true],
+      binding_name: [in: :path, type: :string, required: true]
+    ],
+    responses: [
+      ok: {"Connection check", "application/json", SignalConnectionCheckResponse},
+      unauthorized: {"Unauthorized", "application/json", ErrorEnvelope},
+      forbidden: {"Forbidden", "application/json", ErrorEnvelope},
+      not_found: {"Not found", "application/json", ErrorEnvelope},
+      unprocessable_entity:
+        {"Check unavailable for this binding", "application/json", ErrorEnvelope},
       service_unavailable: {"Adapter registry unavailable", "application/json", ErrorEnvelope}
     ]
   )
@@ -205,6 +223,18 @@ defmodule AnkoleWeb.SignalBindingController do
         config: result.config,
         stored_secret_paths: result.stored_secret_paths
       })
+    else
+      {:error, reason} -> error(conn, reason)
+    end
+  end
+
+  def check_connection(conn, params) do
+    with {:ok, agent_uid} <- ConsoleParams.text(params, :agent_uid),
+         {:ok, binding_name} <- ConsoleParams.text(params, :binding_name),
+         :ok <-
+           ConsolePolicy.authorize(conn, "agent:#{agent_uid}:signal_gateway_bindings", "update"),
+         {:ok, report} <- SignalsGateway.check_connection(agent_uid, binding_name) do
+      json(conn, report)
     else
       {:error, reason} -> error(conn, reason)
     end
@@ -380,6 +410,19 @@ defmodule AnkoleWeb.SignalBindingController do
   defp error(conn, :agent_not_found), do: error(conn, 404, "not_found", "agent was not found")
   defp error(conn, :binding_not_found), do: error(conn, 404, "not_found", "binding was not found")
   defp error(conn, :outbox_not_found), do: error(conn, 404, "not_found", "delivery was not found")
+
+  defp error(conn, :connection_check_unsupported),
+    do:
+      error(
+        conn,
+        422,
+        "connection_check_unsupported",
+        "this signal adapter has no connection check"
+      )
+
+  defp error(conn, :binding_config_unavailable),
+    do:
+      error(conn, 422, "binding_config_unavailable", "saved binding configuration is unavailable")
 
   defp error(conn, reason)
        when reason in [:outbox_not_requeueable, :outbox_ambiguous_delivery_not_requeueable],

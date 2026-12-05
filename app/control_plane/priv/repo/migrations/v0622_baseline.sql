@@ -4,9 +4,9 @@ SET LOCAL check_function_bodies = false;
 
 CREATE SCHEMA IF NOT EXISTS paradedb;
 
-CREATE EXTENSION IF NOT EXISTS pg_search WITH SCHEMA paradedb;
-
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+
+CREATE EXTENSION IF NOT EXISTS pg_search WITH SCHEMA paradedb;
 
 CREATE TYPE public.agent_type AS ENUM (
     'ai_colleague'

@@ -129,6 +129,59 @@ defmodule FeishuOpenAPI.WS.ClientTest do
     assert frame.service == 42
     assert_receive {:websocket_pong, ^server, "provider-heartbeat"}, 1_000
     assert Client.status(pid) == :connected
+
+    current_timer = :sys.get_state(pid).ping_timer
+    send(pid, {:timeout, make_ref(), :ping})
+    send(pid, {:timeout, make_ref(), :reconnect})
+
+    assert Client.status(pid) == :connected
+    assert :sys.get_state(pid).ping_timer == current_timer
+  end
+
+  test "failed upgrades consume the provider's reconnect allowance" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, {_address, port}} = :inet.sockname(listener)
+
+    server =
+      Task.async(fn ->
+        for _attempt <- 1..2 do
+          {:ok, socket} = :gen_tcp.accept(listener, 3_000)
+          assert {:ok, _request} = recv_until_headers(socket)
+
+          assert :ok =
+                   :gen_tcp.send(
+                     socket,
+                     "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                   )
+
+          :ok = :gen_tcp.close(socket)
+        end
+      end)
+
+    client =
+      APIClient.new("cli_ws_failed_upgrade", "secret",
+        req_options: [
+          plug: fn conn ->
+            Req.Test.json(conn, %{
+              "code" => 0,
+              "data" => %{
+                "URL" => "ws://127.0.0.1:#{port}/ws?service_id=42",
+                "ClientConfig" => %{"ReconnectNonce" => 1, "ReconnectCount" => 1}
+              }
+            })
+          end
+        ]
+      )
+
+    previous = Process.flag(:trap_exit, true)
+    {:ok, pid} = Client.start_link(client: client, dispatcher: Dispatcher.new())
+
+    try do
+      assert_receive {:EXIT, ^pid, {:shutdown, {:reconnect_exhausted, _reason}}}, 4_000
+      Task.await(server)
+    after
+      Process.flag(:trap_exit, previous)
+    end
   end
 
   defp run_websocket_server(listener, parent) do

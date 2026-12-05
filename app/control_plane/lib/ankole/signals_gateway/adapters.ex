@@ -32,6 +32,7 @@ defmodule Ankole.SignalsGateway.Adapters do
       :display_name,
       :config_key_pattern,
       :config_module,
+      :connection_check_module,
       :worker_env_module,
       :binding_saved_module,
       :author_hydrator,
@@ -49,6 +50,7 @@ defmodule Ankole.SignalsGateway.Adapters do
             fields: [map()],
             config_key_pattern: String.t() | nil,
             config_module: module() | nil,
+            connection_check_module: module() | nil,
             worker_env_module: module() | nil,
             binding_saved_module: module() | nil,
             author_hydrator: module() | nil,
@@ -172,6 +174,13 @@ defmodule Ankole.SignalsGateway.Adapters do
          :ok <-
            validate_optional_adapter_module(
              declaration,
+             :connection_check_module,
+             :check_connection,
+             2
+           ),
+         :ok <-
+           validate_optional_adapter_module(
+             declaration,
              :worker_env_module,
              :resolve_worker_env,
              1
@@ -200,6 +209,7 @@ defmodule Ankole.SignalsGateway.Adapters do
          fields: list_value(declaration, :fields),
          config_key_pattern: value(declaration, :config_key_pattern),
          config_module: value(declaration, :config_module),
+         connection_check_module: value(declaration, :connection_check_module),
          worker_env_module: value(declaration, :worker_env_module),
          binding_saved_module: value(declaration, :binding_saved_module),
          author_hydrator: value(declaration, :author_hydrator),

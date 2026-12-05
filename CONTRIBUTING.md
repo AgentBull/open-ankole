@@ -69,8 +69,8 @@ Use the root Bun commands in this guide. Run `mix` directly only when a module-s
 If the repository is not already present, clone your fork or the upstream repository:
 
 ```bash
-git clone https://github.com/AgentBull/ankole.git
-cd ankole
+git clone https://github.com/AgentBull/open-ankole.git
+cd open-ankole
 git status --short
 ```
 
@@ -442,6 +442,11 @@ http://localhost:4000/sessions/oidc/lark-main/callback
 ```
 
 ### Login works but the bot does not reply
+
+In the Console, open the saved Feishu or Lark routing rule and select
+**Check connection**. The check reads the bot status, the long connection for
+this rule, and the chat permissions for its saved group message mode. If Feishu
+or Lark cannot report permissions, check them in the developer console.
 
 Check these boundaries in order:
 
