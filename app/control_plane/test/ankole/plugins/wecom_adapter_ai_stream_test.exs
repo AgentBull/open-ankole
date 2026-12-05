@@ -17,6 +17,7 @@ defmodule Ankole.Plugins.WeComAdapterAIStreamTest do
   alias Ankole.SignalsGateway.ReplyPresentation
   alias Ankole.SignalsGateway.ReplyPreviewAdapter
   alias Ankole.SignalsGateway.ReplyPreviewAdapter.Request
+  alias Ankole.WeComBotTestServer
 
   defmodule FakeBotClient do
     use GenServer
@@ -39,7 +40,7 @@ defmodule Ankole.Plugins.WeComAdapterAIStreamTest do
 
   @channel_id "wecom:wr-stream-1"
 
-  defp setup_stream_binding(channel_metadata) do
+  defp setup_stream_binding(channel_metadata, respond \\ nil) do
     AppConfigureRegistry.clear_for_test()
     AppConfigureCache.clear_for_test()
 
@@ -81,12 +82,16 @@ defmodule Ankole.Plugins.WeComAdapterAIStreamTest do
     |> Channel.changeset(%{metadata: Map.merge(channel.metadata, channel_metadata)})
     |> Repo.update!()
 
-    key = Config.connection_key(config)
+    if respond do
+      WeComBotTestServer.start(config, respond)
+    else
+      key = Config.connection_key(config)
 
-    start_supervised!(%{
-      id: {:fake_bot, key},
-      start: {FakeBotClient, :start_link, [key, self()]}
-    })
+      start_supervised!(%{
+        id: {:fake_bot, key},
+        start: {FakeBotClient, :start_link, [key, self()]}
+      })
+    end
 
     event
   end
@@ -192,14 +197,98 @@ defmodule Ankole.Plugins.WeComAdapterAIStreamTest do
     assert Enum.map_join(pages, "", & &1["source"]) == long_answer
   end
 
+  test "846605/846608 during working degrades silently and terminal strips sealed prefix with proactive send" do
+    event =
+      setup_stream_binding(fresh_anchor_metadata(), fn
+        "aibot_respond_msg", _req_id, %{"msgtype" => "stream"} ->
+          {:error,
+           WeComOpenAPI.Error.from_ack(%{"errcode" => 846_608, "errmsg" => "stream expired"})}
+
+        _cmd, req_id, _body ->
+          {:ok,
+           %{
+             "headers" => %{"req_id" => req_id},
+             "errcode" => 0,
+             "body" => %{"msgid" => "pro-#{req_id}"}
+           }}
+      end)
+
+    assert {:error, {:degraded, :plain_text, :stream_expired}} =
+             update(request(event, working("draft"), :working))
+
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-stream-1", %{"msgtype" => "stream"}}
+    refute_receive {:bot_frame, "aibot_send_msg", _req, _body}, 50
+
+    assert {:ok, _result} =
+             finalize(request(fresh(event), completed("final answer"), :terminal))
+
+    refute_receive {:bot_frame, "aibot_respond_msg", _req, _body}, 50
+
+    assert_receive {:bot_frame, "aibot_send_msg", _req,
+                    %{"msgtype" => "markdown", "markdown" => %{"content" => "final answer"}}}
+
+    event2 =
+      setup_stream_binding(fresh_anchor_metadata(), fn
+        "aibot_respond_msg", _req_id, %{"msgtype" => "stream"} ->
+          {:error,
+           WeComOpenAPI.Error.from_ack(%{"errcode" => 846_605, "errmsg" => "req_id expired"})}
+
+        _cmd, req_id, _body ->
+          {:ok,
+           %{
+             "headers" => %{"req_id" => req_id},
+             "errcode" => 0,
+             "body" => %{"msgid" => "pro-#{req_id}"}
+           }}
+      end)
+
+    sealed_checkpoint = %{
+      "version" => 1,
+      "req_id" => "req-stream-1",
+      "streaming_state" => "open",
+      "pages" => [
+        %{
+          "index" => 0,
+          "stream_id" => "ankole:#{event2.id}:0",
+          "source" => "sealed prefix ",
+          "sealed" => true,
+          "opened_at" => DateTime.to_iso8601(DateTime.utc_now())
+        }
+      ]
+    }
+
+    {:ok, _} =
+      Ankole.SignalsGateway.Actors.put_reply_preview_checkpoint(event2.id, sealed_checkpoint)
+
+    assert {:ok, result2} =
+             finalize(
+               request(fresh(event2), completed("sealed prefix tail remainder"), :terminal)
+             )
+
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-stream-1", %{"msgtype" => "stream"}}
+    refute_receive {:bot_frame, "aibot_respond_msg", _req, %{"msgtype" => "markdown"}}, 50
+    assert_receive {:bot_frame, "aibot_send_msg", _req, send_body2}
+    assert send_body2["markdown"]["content"] == "tail remainder"
+
+    assert [%{"index" => 0, "source" => "tail remainder"}] =
+             result2.reply_preview_checkpoint["plain_chunks"]
+
+    assert {:ok, _retry2} =
+             finalize(
+               request(fresh(event2), completed("sealed prefix tail remainder"), :terminal)
+             )
+
+    refute_receive {:bot_frame, "aibot_send_msg", _req, _body}, 50
+  end
+
   test "an over-age open page is frozen at its written source and the chain continues" do
     event = setup_stream_binding(fresh_anchor_metadata())
 
     assert {:ok, _open} = open(request(event, working("first page text"), :working))
     assert_receive {:bot_frame, "aibot_respond_msg", _req, _body}
 
-    # Age the open page past the 9-minute axis and clear the write throttle.
-    stale = DateTime.utc_now() |> DateTime.add(-10 * 60) |> DateTime.to_iso8601()
+    # Age the open page past the five-minute limit and clear the write throttle.
+    stale = DateTime.utc_now() |> DateTime.add(-6 * 60) |> DateTime.to_iso8601()
     stored = fresh(event)
     checkpoint = ReplyPreviewAdapter.adapter_checkpoint(stored.reply_preview_checkpoint)
     [page] = checkpoint["pages"]

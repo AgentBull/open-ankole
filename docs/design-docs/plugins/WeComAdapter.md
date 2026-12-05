@@ -128,8 +128,9 @@ Markdown text, send one attachment, or send a template card.
 Each send resolves a channel. A fresh respond anchor rides `aibot_respond_msg`
 and, in a group, the platform quotes the trigger message. Without an anchor,
 the proactive `aibot_send_msg` path needs the user to have messaged the bot in
-that conversation before. Media has no verified proactive carrier, so an
-attachment without a respond anchor fails with a clear error.
+that conversation before. When WeCom rejects an expired anchor, text and
+template cards retry through that proactive channel. An attachment requires a
+fresh anchor and reports an operator-action error when WeCom rejects it.
 
 Text uses the WeCom Markdown subset. Tables pass through; images degrade to
 links. An oversized image or video and a non-AMR voice file all ship as plain
@@ -165,7 +166,7 @@ so every provider write is replay-safe.
 
 Two limits drive paging: a source-byte budget below the 20480-byte message
 cap, and the platform rule that one stream must finish within 10 minutes. An
-open page near that deadline freezes at its last written text, seals, and the
+open page older than five minutes freezes at its last written text, seals, and the
 chain continues on a new stream message.
 
 The ActorEvent checkpoint is the durable page ledger. It stores each page's
@@ -173,10 +174,10 @@ stream ID, source slice, open time, and sealed state, plus the pinned reply
 `req_id` and the last presentation that recovery can render. Sealed pages do
 not change.
 
-A turn without a respond anchor cannot stream. Working updates then return a
-non-retryable error and only the final durable delivery falls back to plain
-Markdown sends. The checkpoint records each delivered chunk, so an outbox
-retry resumes after the last recorded chunk.
+A missing or expired respond anchor ends the live preview. The final durable
+delivery sends the answer that follows the already sealed pages as plain
+Markdown. The checkpoint records each delivered chunk, so an outbox retry
+resumes after the last recorded chunk.
 
 ## Import People and Sign In
 

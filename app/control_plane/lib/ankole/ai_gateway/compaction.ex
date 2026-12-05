@@ -70,6 +70,7 @@ defmodule Ankole.AIGateway.Compaction do
   # thread forgot — and that reading stops at the first opaque capsule.
   @default_upstream false
   @provider_history_trigger_share 0.75
+  @provider_history_retained_share 0.5
   @default_config %{
     "threshold" => @default_threshold_percent,
     "max_threshold_tokens" => @default_max_threshold_tokens,
@@ -241,7 +242,7 @@ defmodule Ankole.AIGateway.Compaction do
         total_tokens > threshold.tokens ->
           plan_compact_history(context)
 
-        provider_history_checkpoint_due?(history) ->
+        provider_history_checkpoint_due?(context) ->
           plan_provider_history_checkpoint(context)
 
         true ->
@@ -250,11 +251,24 @@ defmodule Ankole.AIGateway.Compaction do
     end
   end
 
-  defp provider_history_checkpoint_due?(history) do
-    history
-    |> messages_to_items()
-    |> Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage()
-    |> Kernel.>=(@provider_history_trigger_share)
+  defp provider_history_checkpoint_due?(%PlanContext{} = context) do
+    case provider_history_items(context.subject_uid, context.history, context.current_input) do
+      {:ok, items} ->
+        Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage(items) >=
+          @provider_history_trigger_share
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  @doc false
+  @spec provider_history_items(String.t(), [Message.t()], [map()]) ::
+          {:ok, [map()]} | {:error, term()}
+  def provider_history_items(subject_uid, history, current_input) do
+    with {:ok, items} <- history_items_for_artifact(subject_uid, history) do
+      CompactionArtifacts.resolve_input_handles(subject_uid, items ++ input_items(current_input))
+    end
   end
 
   defp plan_provider_history_checkpoint(%PlanContext{} = context) do
@@ -1694,10 +1708,15 @@ defmodule Ankole.AIGateway.Compaction do
         do: 1..(start_count - 1) |> Enum.to_list() |> Enum.reverse(),
         else: []
 
-    Enum.find(forward_counts ++ backward_counts, fn count ->
+    counts = forward_counts ++ backward_counts
+
+    fits_budget? = fn count ->
       safe_row_boundary?(boundary_plan, count) and
         retained_tail_within_budget?(boundary_plan, count, retained_tail_budget_tokens)
-    end)
+    end
+
+    Enum.find(counts, &(fits_budget?.(&1) and elem(boundary_plan.tail_history_fits, &1))) ||
+      Enum.find(counts, fits_budget?)
   end
 
   defp compaction_boundary_plan(rows, current_input) do
@@ -1713,25 +1732,33 @@ defmodule Ankole.AIGateway.Compaction do
       ]
       |> List.to_tuple()
 
-    total_row_stats =
-      Enum.reduce(row_stats, %{count: 0, bytes: 0}, fn stats, total ->
-        %{count: total.count + stats.count, bytes: total.bytes + stats.bytes}
+    zero_stats = %{count: 0, bytes: 0, history_bytes: 0}
+    total_row_stats = Enum.reduce(row_stats, zero_stats, &add_item_stats/2)
+    prefix_stats = [zero_stats | Enum.scan(row_stats, zero_stats, &add_item_stats/2)]
+
+    tail_stats =
+      Enum.map(prefix_stats, fn prefix ->
+        %{
+          count: total_row_stats.count - prefix.count + current_stats.count,
+          bytes: total_row_stats.bytes - prefix.bytes + current_stats.bytes,
+          history_bytes:
+            total_row_stats.history_bytes - prefix.history_bytes + current_stats.history_bytes
+        }
       end)
 
-    prefix_stats =
-      [
-        %{count: 0, bytes: 0}
-        | Enum.scan(row_stats, %{count: 0, bytes: 0}, fn stats, prefix ->
-            %{count: prefix.count + stats.count, bytes: prefix.bytes + stats.bytes}
-          end)
-      ]
-
     tail_token_estimates =
-      prefix_stats
-      |> Enum.map(fn prefix ->
-        tail_count = total_row_stats.count - prefix.count + current_stats.count
-        tail_bytes = total_row_stats.bytes - prefix.bytes + current_stats.bytes
-        json_list_token_estimate(tail_count, tail_bytes)
+      tail_stats
+      |> Enum.map(&json_list_token_estimate(&1.count, &1.bytes))
+      |> List.to_tuple()
+
+    tail_history_fits =
+      tail_stats
+      |> Enum.map(fn stats ->
+        Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage(
+          stats.count,
+          stats.history_bytes
+        ) <=
+          @provider_history_retained_share
       end)
       |> List.to_tuple()
 
@@ -1740,14 +1767,25 @@ defmodule Ankole.AIGateway.Compaction do
     %{
       safe_item_cuts: ResponseItems.safe_boundary_cuts(all_items),
       prefix_item_counts: prefix_item_counts,
-      tail_token_estimates: tail_token_estimates
+      tail_token_estimates: tail_token_estimates,
+      tail_history_fits: tail_history_fits
     }
   end
 
   defp json_item_stats(items) do
-    Enum.reduce(items, %{count: 0, bytes: 0}, fn item, stats ->
-      %{count: stats.count + 1, bytes: stats.bytes + byte_size(Ankole.JSON.encode!(item))}
-    end)
+    %{
+      count: length(items),
+      bytes: Enum.reduce(items, 0, &(byte_size(Ankole.JSON.encode!(&1)) + &2)),
+      history_bytes: Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_bytes(items)
+    }
+  end
+
+  defp add_item_stats(stats, total) do
+    %{
+      count: total.count + stats.count,
+      bytes: total.bytes + stats.bytes,
+      history_bytes: total.history_bytes + stats.history_bytes
+    }
   end
 
   defp json_list_token_estimate(item_count, item_bytes) do

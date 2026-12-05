@@ -668,7 +668,7 @@ defmodule FakeFeishu.State do
   def handle_call({:bot_reply_message, target_id, params}, _from, state) do
     case live_message(state, target_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       target ->
         {message, state} = insert_bot_message(state, params, target)
@@ -679,7 +679,7 @@ defmodule FakeFeishu.State do
   def handle_call({:bot_edit_message, target_id, params}, _from, state) do
     case live_message(state, target_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       _target ->
         {state, card_id} =
@@ -706,7 +706,7 @@ defmodule FakeFeishu.State do
   def handle_call({:bot_delete_message, target_id}, _from, state) do
     case live_message(state, target_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       _target ->
         state = update_in_message(state, target_id, fn message -> %{message | deleted: true} end)
@@ -718,7 +718,7 @@ defmodule FakeFeishu.State do
   def handle_call({:bot_add_reaction, target_id, emoji_type, app_id}, _from, state) do
     case live_message(state, target_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       _target ->
         {seq, state} = next_seq(state)
@@ -742,7 +742,7 @@ defmodule FakeFeishu.State do
   def handle_call({:bot_remove_reaction, target_id, reaction_id}, _from, state) do
     case live_message(state, target_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       _target ->
         state =
@@ -757,7 +757,7 @@ defmodule FakeFeishu.State do
   def handle_call({:list_reactions, message_id, reaction_type}, _from, state) do
     case live_message(state, message_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       message ->
         items =
@@ -774,7 +774,7 @@ defmodule FakeFeishu.State do
   def handle_call({:get_message, message_id}, _from, state) do
     case live_message(state, message_id) do
       nil ->
-        {:reply, {:error, 23_000, "message not exist"}, state}
+        {:reply, {:error, 230_011, "message not exist"}, state}
 
       message ->
         item = %{

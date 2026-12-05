@@ -23,7 +23,7 @@ The Worker image build installs OfficeCLI and checks its version. Run `officecli
 A Playbook carries the extra rules for one kind of document. Before you plan the document, list the Playbooks and read every one that matches the request:
 
 ```bash
-bun /repo/app/library/agent-plugins/office/tools/list_playbooks.ts docx
+bun "$ANKOLE_BUILTIN_SKILLS_ROOT/agent-plugins/office/tools/list_playbooks.ts" docx
 ```
 
 Each line gives the Playbook name, its absolute path, and the condition that selects it. A Playbook inherits every rule in this skill and adds to it, so read this skill first and keep both. When no Playbook matches, build from this skill alone.

@@ -17,6 +17,8 @@ defmodule FeishuOpenAPI.WS.Client do
     * Sends a `pbbp2` application ping immediately after upgrade, then every
       `ping_interval` seconds (default 120s, overridable by its application
       pong payload).
+    * Reconnects if the upgrade stalls for 15 seconds or three consecutive
+      pings go unanswered.
     * Echoes every RFC 6455 WebSocket ping payload in a transport pong; Mint
       deliberately leaves that protocol housekeeping to its caller.
     * Re-assembles fragmented messages (headers `sum > 1`, `seq`, `message_id`)
@@ -49,6 +51,8 @@ defmodule FeishuOpenAPI.WS.Client do
   alias FeishuOpenAPI.{Client, Event.Envelope, WS.Frame, WS.Protocol, Event.Dispatcher}
 
   @default_ping_interval_s 120
+  @default_max_missed_pongs 3
+  @default_upgrade_timeout_ms :timer.seconds(15)
   @default_reconnect_interval_s 120
   # First reconnect after a clean close waits a random 0..nonce seconds so a fleet
   # of clients dropped together doesn't reconnect in lockstep (thundering herd).
@@ -64,7 +68,7 @@ defmodule FeishuOpenAPI.WS.Client do
   # Field notes for the non-obvious ones:
   #   service_id        — parsed from the WS URL, echoed back in every frame
   #   reconnect_attempt — count since the last successful connect; resets to 0 on
-  #                       connect and drives the nonce-vs-interval delay choice
+  #                       upgrade and drives the nonce-vs-interval delay choice
   #   reconnect_count   — max attempts before giving up; -1 means "unlimited"
   #   fragments         — message_id => partial fragment set, evicted after TTL
   #   dispatch_tasks    — Task ref => {frame, event_type, start_ms} for in-flight
@@ -84,6 +88,10 @@ defmodule FeishuOpenAPI.WS.Client do
             reconnect_timer: nil,
             ping_interval_s: @default_ping_interval_s,
             ping_timer: nil,
+            missed_pongs: 0,
+            max_missed_pongs: @default_max_missed_pongs,
+            upgrade_timer: nil,
+            upgrade_timeout_ms: @default_upgrade_timeout_ms,
             fragments: %{},
             dispatch_tasks: %{},
             upgrade_buffer: <<>>,
@@ -106,6 +114,8 @@ defmodule FeishuOpenAPI.WS.Client do
       handlers off the main GenServer loop. Defaults to
       `FeishuOpenAPI.EventTaskSupervisor` (started by this application). Pass
       your own for isolation or per-test task supervisors.
+    * `:upgrade_timeout_ms` — time to wait for the server to upgrade. Defaults to 15000.
+    * `:max_missed_pongs` — consecutive unanswered pings allowed. Defaults to 3.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -148,7 +158,9 @@ defmodule FeishuOpenAPI.WS.Client do
       client: client,
       dispatcher: dispatcher,
       task_supervisor: Keyword.get(opts, :task_supervisor, FeishuOpenAPI.EventTaskSupervisor),
-      auto_reconnect: Keyword.get(opts, :auto_reconnect, true)
+      auto_reconnect: Keyword.get(opts, :auto_reconnect, true),
+      upgrade_timeout_ms: Keyword.get(opts, :upgrade_timeout_ms, @default_upgrade_timeout_ms),
+      max_missed_pongs: Keyword.get(opts, :max_missed_pongs, @default_max_missed_pongs)
     }
 
     # Connecting is deferred to a message so `start_link/1` returns quickly and
@@ -195,11 +207,33 @@ defmodule FeishuOpenAPI.WS.Client do
     end
   end
 
-  def handle_info({:timeout, ref, :ping}, %{ping_timer: ref} = state) do
+  def handle_info({:timeout, ref, :ping}, %{ping_timer: ref, status: :connected} = state) do
     state = %{state | ping_timer: nil}
-    state = handle_send_result(send_ping(state), state, "ping")
 
-    {:noreply, schedule_ping(state)}
+    if state.missed_pongs >= state.max_missed_pongs do
+      Logger.warning(
+        "feishu_openapi ws pong timeout app_id=#{state.client.app_id} missed_pongs=#{state.missed_pongs}"
+      )
+
+      state
+      |> drop_conn()
+      |> maybe_schedule_reconnect(:ping_timeout)
+    else
+      state = %{state | missed_pongs: state.missed_pongs + 1}
+      state = handle_send_result(send_ping(state), state, "ping")
+      {:noreply, schedule_ping(state)}
+    end
+  end
+
+  def handle_info(
+        {:timeout, ref, :upgrade},
+        %{upgrade_timer: ref, status: :upgrading} = state
+      ) do
+    Logger.warning("feishu_openapi ws upgrade timeout app_id=#{state.client.app_id}")
+
+    state
+    |> drop_conn()
+    |> maybe_schedule_reconnect(:upgrade_timeout)
   end
 
   def handle_info({:timeout, ref, :reconnect}, %{reconnect_timer: ref} = state) do
@@ -208,7 +242,7 @@ defmodule FeishuOpenAPI.WS.Client do
     {:noreply, %{state | reconnect_timer: nil}}
   end
 
-  def handle_info({:timeout, _ref, timer}, state) when timer in [:ping, :reconnect],
+  def handle_info({:timeout, _ref, timer}, state) when timer in [:ping, :reconnect, :upgrade],
     do: {:noreply, state}
 
   # Reconnect logic asked to give up (e.g. attempts exhausted); turn that into a
@@ -300,7 +334,10 @@ defmodule FeishuOpenAPI.WS.Client do
     with {:ok, endpoint, client_config} <- fetch_endpoint(state.client),
          {:ok, scheme, host, port, path} <- parse_url(endpoint),
          {:ok, conn} <-
-           Mint.HTTP.connect(http_scheme(scheme), host, port, protocols: [:http1]),
+           Mint.HTTP.connect(http_scheme(scheme), host, port,
+             protocols: [:http1],
+             transport_opts: [keepalive: true]
+           ),
          {:ok, conn, ref} <-
            Mint.WebSocket.upgrade(scheme, conn, path, headers()) do
       state =
@@ -314,6 +351,7 @@ defmodule FeishuOpenAPI.WS.Client do
            request_ref: ref,
            service_id: Protocol.service_id_from_url(endpoint),
            reconnect_timer: nil,
+           upgrade_timer: schedule_upgrade_timeout(state.upgrade_timeout_ms),
            status: :upgrading
        }}
     else
@@ -428,11 +466,15 @@ defmodule FeishuOpenAPI.WS.Client do
            upgrade_headers
          ) do
       {:ok, conn, websocket} ->
+        if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
+
         state = %{
           state
           | conn: conn,
             websocket: websocket,
             status: :connected,
+            upgrade_timer: nil,
+            missed_pongs: 1,
             reconnect_attempt: 0
         }
 
@@ -499,7 +541,7 @@ defmodule FeishuOpenAPI.WS.Client do
   end
 
   # A peer pong is proof of life but carries no application-level config.
-  defp handle_ws_frame({:pong, _payload}, state), do: state
+  defp handle_ws_frame({:pong, _payload}, state), do: %{state | missed_pongs: 0}
 
   defp handle_ws_frame({:close, code, reason}, state) do
     # Peer-initiated close is a recoverable event (e.g. server rotation), so drop
@@ -775,6 +817,11 @@ defmodule FeishuOpenAPI.WS.Client do
 
   defp schedule_ping(state), do: state
 
+  defp schedule_upgrade_timeout(timeout_ms) when is_integer(timeout_ms) and timeout_ms > 0,
+    do: :erlang.start_timer(timeout_ms, self(), :upgrade)
+
+  defp schedule_upgrade_timeout(_timeout_ms), do: nil
+
   # Decides the next reconnect step. Pure w.r.t. timers it sets, so both the
   # callback-returning and state-returning callers can share it.
   defp reconnect_action(state, reason) do
@@ -872,6 +919,8 @@ defmodule FeishuOpenAPI.WS.Client do
   end
 
   defp apply_pong_config(%Frame{payload: payload}, state) do
+    state = %{state | missed_pongs: 0}
+
     case Protocol.config_from_payload(payload) do
       {:ok, config} ->
         state = apply_client_config(state, config)
@@ -891,11 +940,12 @@ defmodule FeishuOpenAPI.WS.Client do
   end
 
   # Full connection teardown, reused by every disconnect path. Cancels the ping
-  # timer, closes the socket, and demonitors in-flight dispatch tasks (their late
+  # and upgrade timers, closes the socket, and demonitors in-flight dispatch tasks (their late
   # replies/:DOWNs will then be ignored). Resets all connection-scoped fields but
   # preserves reconnect bookkeeping, which lives outside this struct slice.
   defp drop_conn(state) do
     if state.ping_timer, do: Process.cancel_timer(state.ping_timer)
+    if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
 
     if state.conn, do: _ = Mint.HTTP.close(state.conn)
 
@@ -908,6 +958,8 @@ defmodule FeishuOpenAPI.WS.Client do
         request_ref: nil,
         service_id: 0,
         ping_timer: nil,
+        upgrade_timer: nil,
+        missed_pongs: 0,
         status: :disconnected,
         fragments: %{},
         dispatch_tasks: %{}
@@ -916,7 +968,15 @@ defmodule FeishuOpenAPI.WS.Client do
 
   defp validate_start_opts!(opts) when is_list(opts) do
     opts =
-      Keyword.validate!(opts, [:client, :dispatcher, :auto_reconnect, :name, :task_supervisor])
+      Keyword.validate!(opts, [
+        :client,
+        :dispatcher,
+        :auto_reconnect,
+        :name,
+        :task_supervisor,
+        :upgrade_timeout_ms,
+        :max_missed_pongs
+      ])
 
     unless match?(%Client{}, Keyword.fetch!(opts, :client)) do
       raise ArgumentError, "WS client option :client must be a FeishuOpenAPI.Client struct"

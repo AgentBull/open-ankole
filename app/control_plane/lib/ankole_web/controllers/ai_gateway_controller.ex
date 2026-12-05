@@ -284,6 +284,8 @@ defmodule AnkoleWeb.AIGatewayController do
     end
   end
 
+  @default_sse_keepalive_ms 15_000
+
   defp stream_response(conn, subject_uid, request, response_opts) do
     case AIGateway.open_sse_stream(subject_uid, request, response_opts) do
       {:ok, stream, _meta} ->
@@ -291,6 +293,7 @@ defmodule AnkoleWeb.AIGatewayController do
           conn
           |> put_resp_header("content-type", "text/event-stream")
           |> put_resp_header("cache-control", "no-cache")
+          |> put_resp_header("x-accel-buffering", "no")
           |> send_chunked(200)
 
         stream_sse_events(conn, stream)
@@ -317,8 +320,13 @@ defmodule AnkoleWeb.AIGatewayController do
   # A stream that ends without its terminal, including an owner that exits, is
   # closed with one error event so the client never waits on a dead stream.
   defp stream_sse_events(conn, stream) do
-    case ResponseStream.next(stream, :infinity) do
-      {:ok, events, :continue} ->
+    case ResponseStream.next_with_keepalive(
+           stream,
+           sse_keepalive_ms(),
+           conn,
+           &send_sse_keepalive/1
+         ) do
+      {:ok, events, :continue, conn} ->
         case chunk_all(conn, Enum.map(events, &encode_sse_event/1)) do
           {:ok, conn} ->
             stream_sse_events(conn, stream)
@@ -328,11 +336,25 @@ defmodule AnkoleWeb.AIGatewayController do
             conn
         end
 
-      {:ok, events, {:terminal, _outcome}} ->
+      {:ok, events, {:terminal, _outcome}, conn} ->
         finish_sse(conn, Enum.map(events, &encode_sse_event/1))
 
-      {:error, reason} ->
+      {:halted, conn} ->
+        _ = AIGateway.cancel_response_stream(stream, "sse_client_disconnected")
+        conn
+
+      {:error, reason, conn} ->
         finish_sse(conn, [encode_sse_event(sse_error_event(reason))])
+    end
+  end
+
+  defp sse_keepalive_ms,
+    do: Application.get_env(:ankole, :ai_gateway_sse_keepalive_ms, @default_sse_keepalive_ms)
+
+  defp send_sse_keepalive(conn) do
+    case Plug.Conn.chunk(conn, ": keepalive\n\n") do
+      {:ok, conn} -> {:cont, conn}
+      {:error, _reason} -> {:halt, conn}
     end
   end
 

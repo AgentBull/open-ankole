@@ -1,6 +1,7 @@
 import { ms } from '@agentbull/active-support'
 import { compareCodePointStrings } from '../common/ordering'
-import { errorMessage } from '../common/errors'
+import { errorMessage, nodeErrorCode } from '../common/errors'
+import { pathIsWithin } from '../core/path-boundary'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises'
@@ -76,11 +77,14 @@ export class BrowserRouteMaterializer {
       backend: immutableBackendIdentity(backend),
       profile: { seed_fingerprint: profile.seed_fingerprint ?? null }
     })
-    const routeRecordPath = join(resolve(input.scopeRoot), '.ankole', 'browser-route.json')
+    const scopeRoot = resolve(input.scopeRoot)
+    const routeRecordPath = join(scopeRoot, '.ankole', 'browser-route.json')
+    const artifactRoot = resolve(input.artifactRoot)
+    await assertSafeBrowserPath(scopeRoot, routeRecordPath, 'file')
+    await assertSafeBrowserPath(scopeRoot, artifactRoot, 'dir')
     const previous = await readRouteRecord(routeRecordPath)
     const route = previous?.immutable_key === immutableKey ? previous.route_id : opaqueRoute()
     const dataRoot = join(this.root, 'routes', route)
-    const artifactRoot = resolve(input.artifactRoot)
     const materialBase = {
       protocol_version: BrowserProtocolVersion,
       route_id: route,
@@ -99,6 +103,7 @@ export class BrowserRouteMaterializer {
         : previous?.route_id === route
           ? previous.material_generation
           : 0
+    await assertSafeBrowserPath(scopeRoot, routeRecordPath, 'file')
     await atomicJSON(routeRecordPath, {
       version: routeRecordVersion,
       route_id: route,
@@ -106,6 +111,7 @@ export class BrowserRouteMaterializer {
       material_hash: nextMaterialHash,
       material_generation: generation
     } satisfies RouteRecord)
+    await assertSafeBrowserPath(scopeRoot, artifactRoot, 'dir')
     return await this.writeMaterial({ ...materialBase, material_generation: generation }, artifactRoot)
   }
 
@@ -271,6 +277,47 @@ async function fingerprintDirectory(root: string): Promise<string> {
   }
   await visit(root)
   return `sha256:${hash.digest('hex')}`
+}
+
+async function assertSafeBrowserPath(
+  scopeRoot: string,
+  targetPath: string,
+  expectedKind: 'dir' | 'file'
+): Promise<void> {
+  const rel = relative(scopeRoot, targetPath)
+  if (!rel || !pathIsWithin(scopeRoot, targetPath)) {
+    await assertNoSymlinkEntry(targetPath, expectedKind)
+    return
+  }
+
+  await assertNoSymlinkEntry(scopeRoot, 'dir')
+  const segments = rel.split('/').filter(Boolean)
+  let current = scopeRoot
+  for (let i = 0; i < segments.length; i += 1) {
+    current = join(current, segments[i]!)
+    const kind = i === segments.length - 1 ? expectedKind : 'dir'
+    const exists = await assertNoSymlinkEntry(current, kind)
+    if (!exists) return
+  }
+}
+
+async function assertNoSymlinkEntry(path: string, expectedKind: 'dir' | 'file'): Promise<boolean> {
+  try {
+    const info = await lstat(path)
+    if (info.isSymbolicLink()) {
+      throw new Error(`browser path cannot traverse symbolic link: ${path}`)
+    }
+    if (expectedKind === 'dir' && !info.isDirectory()) {
+      throw new Error(`browser directory path is obstructed by non-directory: ${path}`)
+    }
+    if (expectedKind === 'file' && !info.isFile()) {
+      throw new Error(`browser route record is not a regular file: ${path}`)
+    }
+    return true
+  } catch (error) {
+    if (nodeErrorCode(error) === 'ENOENT') return false
+    throw error
+  }
 }
 
 async function atomicJSON(path: string, value: unknown): Promise<void> {

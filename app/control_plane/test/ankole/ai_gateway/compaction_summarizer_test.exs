@@ -5,12 +5,13 @@ defmodule Ankole.AIGateway.CompactionSummarizerTest do
   alias Ankole.AIGateway.CompactionPrompt
   alias Ankole.AIGateway.CompactionSummarizer
 
-  setup do
+  setup tags do
     allow_cache_database_access()
     AppConfigure.Cache.clear_for_test()
     on_exit(fn -> AppConfigure.Cache.clear_for_test() end)
 
     test_pid = self()
+    summary = Map.get(tags, :summary, "## Active Task\nSummarized cleanly.")
 
     base_url =
       start_upstream_server(fn %{path: "v1/responses", body: body} ->
@@ -20,7 +21,7 @@ defmodule Ankole.AIGateway.CompactionSummarizerTest do
          openai_response_stream_events(
            "resp_compaction_summary",
            body["model"],
-           "## Active Task\nSummarized cleanly."
+           summary
          )}
       end)
 
@@ -89,5 +90,23 @@ defmodule Ankole.AIGateway.CompactionSummarizerTest do
     assert_receive {:summarizer_upstream_request, body}
     assert body["instructions"] == CompactionPrompt.system_prompt(:initial)
     assert body["prompt_cache_key"] == "session-affinity-42"
+  end
+
+  @tag summary: "Plain prose handoff without headings."
+  test "accepts a non-empty prose summary without Markdown headings", %{
+    agent: agent,
+    items: items
+  } do
+    assert {:ok, %{text: "Plain prose handoff without headings."}} =
+             CompactionSummarizer.summarize(agent.uid, items, nil)
+
+    assert_receive {:summarizer_upstream_request, _body}
+    refute_received {:summarizer_upstream_request, _body}
+  end
+
+  @tag summary: "   \n  "
+  test "rejects blank summaries", %{agent: agent, items: items} do
+    assert {:error, :empty_compaction_summary} =
+             CompactionSummarizer.summarize(agent.uid, items, nil)
   end
 end

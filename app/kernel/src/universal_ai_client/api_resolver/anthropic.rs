@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod cache_control_tests;
+
 /// Marks private reasoning envelopes so foreign provider text cannot enter replay.
 const ANTHROPIC_REASONING_PREFIX: &str = "ankole-aigateway-anthropic-reasoning:";
 
@@ -726,9 +729,23 @@ fn build_anthropic_body(context: &ResponseContext) -> Result<Map<String, Value>,
         .cloned()
         .unwrap_or_default();
 
-    maybe_put_from(&mut body, &request, "instructions");
-    if let Some(system) = body.remove("instructions") {
-        body.insert("system".to_string(), system);
+    body.remove("instructions");
+    if let Some(system) = request
+        .get("instructions")
+        .filter(|value| {
+            useful_value(value) && value.as_array().is_none_or(|blocks| !blocks.is_empty())
+        })
+        .or_else(|| request.get("system").filter(|value| useful_value(value)))
+    {
+        body.insert("system".to_string(), system.clone());
+    }
+
+    if let Some(cache_control) = request.get("cache_control") {
+        if cache_control.is_null() {
+            body.remove("cache_control");
+        } else {
+            body.insert("cache_control".to_string(), cache_control.clone());
+        }
     }
 
     body.insert(
@@ -798,11 +815,19 @@ fn anthropic_messages(context: &ResponseContext, input: Option<&Value>) -> Value
                             .unwrap_or_default();
                     }
                     Some("function_call") => replay.push_assistant(vec![anthropic_tool_use(map)]),
-                    Some("function_call_output") => replay.push_tool_result(json!({
-                        "type": "tool_result",
-                        "tool_use_id": map.get("call_id").map(value_to_text).unwrap_or_default(),
-                        "content": map.get("output").map(value_to_text).unwrap_or_default()
-                    })),
+                    Some("function_call_output") => {
+                        let call_id = map.get("call_id").map(value_to_text).unwrap_or_default();
+                        let content = match map.get("output") {
+                            Some(output @ Value::Array(parts)) if !parts.is_empty() => {
+                                anthropic_content(Some(output))
+                            }
+                            other => json!(other.map(value_to_text).unwrap_or_default()),
+                        };
+                        replay.push_tool_result(with_cache_control(
+                            json!({"type": "tool_result", "tool_use_id": call_id, "content": content}),
+                            map,
+                        ));
+                    }
                     _type => replay.push_item(map),
                 }
             }
@@ -901,12 +926,15 @@ fn anthropic_tool_use(call: &Map<String, Value>) -> Value {
         })
         .unwrap_or_default();
 
-    json!({
-        "type": "tool_use",
-        "id": call.get("call_id").map(value_to_text).unwrap_or_default(),
-        "name": name,
-        "input": input
-    })
+    with_cache_control(
+        json!({
+            "type": "tool_use",
+            "id": call.get("call_id").map(value_to_text).unwrap_or_default(),
+            "name": name,
+            "input": input
+        }),
+        call,
+    )
 }
 
 fn anthropic_role(role: Option<&str>) -> &'static str {
@@ -927,20 +955,29 @@ fn anthropic_content(content: Option<&Value>) -> Value {
                         return json!({ "type": "text", "text": value_to_text(part) });
                     };
                     match map.get("type").and_then(Value::as_str) {
-                        Some("input_text" | "output_text" | "text") => json!({
-                            "type": "text",
-                            "text": map.get("text").map(value_to_text).unwrap_or_default()
-                        }),
+                        Some("input_text" | "output_text" | "text") => with_cache_control(
+                            json!({
+                                "type": "text",
+                                "text": map.get("text").map(value_to_text).unwrap_or_default()
+                            }),
+                            map,
+                        ),
                         Some("tool_use") => {
                             let mut tool = Map::new();
-                            for key in ["type", "id", "name", "input"] {
+                            for key in ["type", "id", "name", "input", "cache_control"] {
                                 maybe_put_from(&mut tool, map, key);
                             }
                             Value::Object(tool)
                         }
                         Some("tool_result") => {
                             let mut result = Map::new();
-                            for key in ["type", "tool_use_id", "content", "is_error"] {
+                            for key in [
+                                "type",
+                                "tool_use_id",
+                                "content",
+                                "is_error",
+                                "cache_control",
+                            ] {
                                 maybe_put_from(&mut result, map, key);
                             }
                             Value::Object(result)
@@ -962,24 +999,20 @@ fn anthropic_image_part(map: &Map<String, Value>) -> Value {
     };
 
     if let Some((media_type, data)) = parse_image_data_url(&url) {
-        return json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": media_type,
-                "data": data
-            }
-        });
+        return with_cache_control(
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": media_type, "data": data }
+            }),
+            map,
+        );
     }
 
     if url.starts_with("https://") || url.starts_with("http://") {
-        return json!({
-            "type": "image",
-            "source": {
-                "type": "url",
-                "url": url
-            }
-        });
+        return with_cache_control(
+            json!({ "type": "image", "source": { "type": "url", "url": url } }),
+            map,
+        );
     }
 
     anthropic_image_placeholder()
@@ -1056,38 +1089,43 @@ fn anthropic_tools(tools: Option<&Value>) -> Result<Option<Value>, StreamError> 
     let Some(tools) = tools.and_then(Value::as_array) else {
         return Ok(None);
     };
-    let mapped: Vec<Value> = tools
-        .iter()
-        .flat_map(|tool| {
-            let Some(map) = tool.as_object() else {
-                return Vec::new();
-            };
-            if map.get("type").and_then(Value::as_str) == Some("namespace") {
-                return anthropic_namespace_tools(map);
-            }
-            if let Some(function) = map.get("function").and_then(Value::as_object) {
-                let name = function
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(|name| flattened_namespace_tool_name("", name))
-                    .unwrap_or_default();
-                return vec![json!({
+    let mut mapped = Vec::new();
+    for tool in tools {
+        let Some(map) = tool.as_object() else {
+            continue;
+        };
+        if map.get("type").and_then(Value::as_str) == Some("namespace") {
+            mapped.extend(anthropic_namespace_tools(map)?);
+            continue;
+        }
+        if let Some(function) = map.get("function").and_then(Value::as_object) {
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| flattened_namespace_tool_name("", name))
+                .unwrap_or_default();
+            mapped.push(with_cache_control(
+                json!({
                     "name": name,
                     "description": function.get("description").map(value_to_text).unwrap_or_default(),
                     "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object" }))
-                })];
-            }
-            if let Some(name) = map.get("name").filter(|value| useful_value(value)) {
-                let name = flattened_namespace_tool_name("", &value_to_text(name));
-                return vec![json!({
+                }),
+                map,
+            ));
+            continue;
+        }
+        if let Some(name) = map.get("name").filter(|value| useful_value(value)) {
+            let name = flattened_namespace_tool_name("", &value_to_text(name));
+            mapped.push(with_cache_control(
+                json!({
                     "name": name,
                     "description": map.get("description").map(value_to_text).unwrap_or_default(),
                     "input_schema": map.get("input_schema").or_else(|| map.get("parameters")).cloned().unwrap_or_else(|| json!({ "type": "object" }))
-                })];
-            }
-            Vec::new()
-        })
-        .collect();
+                }),
+                map,
+            ));
+        }
+    }
 
     reject_duplicate_emulated_tool_names(
         mapped
@@ -1098,13 +1136,13 @@ fn anthropic_tools(tools: Option<&Value>) -> Result<Option<Value>, StreamError> 
     Ok((!mapped.is_empty()).then_some(Value::Array(mapped)))
 }
 
-fn anthropic_namespace_tools(namespace: &Map<String, Value>) -> Vec<Value> {
+fn anthropic_namespace_tools(namespace: &Map<String, Value>) -> Result<Vec<Value>, StreamError> {
     let namespace_name = namespace
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    namespace
+    let mut tools: Vec<Value> = namespace
         .get("tools")
         .and_then(Value::as_array)
         .into_iter()
@@ -1117,13 +1155,49 @@ fn anthropic_namespace_tools(namespace: &Map<String, Value>) -> Vec<Value> {
                 .unwrap_or(tool);
             let name = function.get("name").and_then(Value::as_str)?;
 
-            Some(json!({
-                "name": flattened_namespace_tool_name(namespace_name, name),
-                "description": function.get("description").map(value_to_text).unwrap_or_default(),
-                "input_schema": function.get("parameters").or_else(|| function.get("input_schema")).cloned().unwrap_or_else(|| json!({ "type": "object" }))
-            }))
+            Some(with_cache_control(
+                json!({
+                    "name": flattened_namespace_tool_name(namespace_name, name),
+                    "description": function.get("description").map(value_to_text).unwrap_or_default(),
+                    "input_schema": function.get("parameters").or_else(|| function.get("input_schema")).cloned().unwrap_or_else(|| json!({ "type": "object" }))
+                }),
+                tool,
+            ))
         })
-        .collect()
+        .collect();
+
+    if let Some(parent) = namespace
+        .get("cache_control")
+        .filter(|value| !value.is_null())
+        && let Some(last) = tools.last_mut().and_then(Value::as_object_mut)
+    {
+        if let Some(child) = last.get("cache_control")
+            && cache_control_ttl(child) != cache_control_ttl(parent)
+        {
+            return Err(StreamError::new(
+                "invalid_request",
+                "api_resolver",
+                "A namespace and its last tool must use the same cache_control TTL.",
+            ));
+        }
+        last.entry("cache_control")
+            .or_insert_with(|| parent.clone());
+    }
+    Ok(tools)
+}
+
+fn cache_control_ttl(cache_control: &Value) -> &str {
+    cache_control
+        .get("ttl")
+        .and_then(Value::as_str)
+        .unwrap_or("5m")
+}
+
+fn with_cache_control(mut block: Value, source: &Map<String, Value>) -> Value {
+    if let Some(cache_control) = source.get("cache_control").filter(|value| !value.is_null()) {
+        block["cache_control"] = cache_control.clone();
+    }
+    block
 }
 
 fn anthropic_function_call_item(context: &ResponseContext, call: &ToolCall, status: &str) -> Value {

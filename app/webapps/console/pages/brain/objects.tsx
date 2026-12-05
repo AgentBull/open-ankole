@@ -128,28 +128,29 @@ function BrainObjectsList() {
       }
       toolbarCanRevealRows
       toolbar={
-        <ResourceSearch
-          label={t('console.brain.objects_search')}
-          placeholder={t('console.brain.objects_search_placeholder')}
-          value={queryDraft}
-          onChange={setQueryDraft}
-          filters={
-            <>
-              {prefixes.map(candidate => (
-                <Button
-                  key={candidate}
-                  size="xs"
-                  type="button"
-                  variant={prefix === candidate ? 'outline' : 'ghost'}
-                  className="font-mono"
-                  onClick={() => setPrefix(current => (current === candidate ? '' : candidate))}>
-                  {candidate}
-                </Button>
-              ))}
-              <FilterSwitch checked={deleted} label={t('console.brain.show_deleted')} onChange={setDeleted} />
-            </>
-          }
-        />
+        <div className="grid min-w-0 flex-1 basis-72 gap-2">
+          <ResourceSearch
+            label={t('console.brain.objects_search')}
+            placeholder={t('console.brain.objects_search_placeholder')}
+            value={queryDraft}
+            onChange={setQueryDraft}
+            filters={<FilterSwitch checked={deleted} label={t('console.brain.show_deleted')} onChange={setDeleted} />}
+          />
+          <div className="flex h-10 min-w-0 items-center gap-3 overflow-x-auto px-1">
+            {prefixes.map(candidate => (
+              <Button
+                key={candidate}
+                size="xs"
+                type="button"
+                aria-pressed={prefix === candidate}
+                variant={prefix === candidate ? 'outline' : 'ghost'}
+                className="shrink-0 font-mono"
+                onClick={() => setPrefix(current => (current === candidate ? '' : candidate))}>
+                {candidate}
+              </Button>
+            ))}
+          </div>
+        </div>
       }>
       {rows.map(object => (
         <TableRow key={object.slug}>

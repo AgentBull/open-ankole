@@ -75,7 +75,7 @@ defmodule Ankole.E2E.Scenarios.Skill do
                chat_id: "oc_chaos_skill",
                chat_type: "p2p",
                text:
-                 "@_user_1 Run CHAOS_SKILL_VIEW_ALL. Use skill_view for jupyter-live-kernel and pdf, then reply exactly CHAOS_SKILL_VIEW_ALL_OK.",
+                 "@_user_1 Run CHAOS_SKILL_VIEW_ALL. Use skill_view for proposal-review and pdf, then reply exactly CHAOS_SKILL_VIEW_ALL_OK.",
                mentions: [mention],
                create_time_ms:
                  DateTime.to_unix(DateTime.add(@base_time, 5_060, :millisecond), :millisecond)
@@ -97,14 +97,14 @@ defmodule Ankole.E2E.Scenarios.Skill do
     rendered = inspect(skill_results)
 
     # One Skill of each runtime. `pdf` is background-job-only, so the main agent
-    # receives the routing and never its body or location. `jupyter-live-kernel`
+    # receives the routing and never its body or location. `proposal-review`
     # runs in the main agent, so it receives the real instructions.
     assert rendered =~ "pdf Skill is a background-task capability"
     assert rendered =~ "create_background_job"
     refute rendered =~ "skill://enabled/pdf"
     refute rendered =~ "# PDF"
 
-    assert rendered =~ "# Jupyter Live Kernel"
+    assert rendered =~ "# Proposal Review"
 
     assert_actor_event_completed!(input.id)
     %{input: input, reply: reply}

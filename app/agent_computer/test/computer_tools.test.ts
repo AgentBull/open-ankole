@@ -398,6 +398,45 @@ describe('computer tools', () => {
     }
   }, 30000)
 
+  it('exposes the built-in Skill library path inside the command sandbox', async () => {
+    const agentHome = mkdtempSync('/agents/ankole-read-library-')
+    const workspaceRoot = join(agentHome, 'sessions', 'session-1')
+    mkdirSync(workspaceRoot, { recursive: true })
+    try {
+      const computer = createContainerComputer(agentHome, workspaceRoot, {
+        workerEnv: { ANKOLE_BUILTIN_SKILLS_ROOT: '/spoof' }
+      })
+      const result = await computer.runCommand({
+        cmd: 'bash',
+        args: [
+          '-c',
+          'test -f "$ANKOLE_BUILTIN_SKILLS_ROOT/agent-plugins/office/skills/docx/SKILL.md" && printf "%s" "$ANKOLE_BUILTIN_SKILLS_ROOT"'
+        ]
+      })
+
+      expect(result.exitCode).toBe(0)
+      expect(await result.output('stdout')).toBe(BUILTIN_SKILLS_ROOT)
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true })
+    }
+  })
+
+  it('returns the binary prefix without counting or returning text lines', async () => {
+    const agentHome = mkdtempSync('/agents/ankole-read-binary-')
+    const workspaceRoot = join(agentHome, 'sessions', 'session-1')
+    mkdirSync(workspaceRoot, { recursive: true })
+    const contents = Buffer.concat([Buffer.from([0]), Buffer.from('binary bytes\n'.repeat(1000))])
+    writeFileSync(join(workspaceRoot, 'binary'), contents)
+    try {
+      const computer = createContainerComputer(agentHome, workspaceRoot)
+      const window = await computer.readFileWindow({ path: 'binary', offset: 1, limit: 2 })
+
+      expect(window).toEqual({ sniff: contents.subarray(0, 8192), lines: [], totalLines: 0 })
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true })
+    }
+  })
+
   it('reads a deep window of a large file with exact numbering, totals, and line clipping', async () => {
     const agentHome = mkdtempSync('/agents/ankole-read-window-')
     const workspaceRoot = join(agentHome, 'sessions', 'session-1')

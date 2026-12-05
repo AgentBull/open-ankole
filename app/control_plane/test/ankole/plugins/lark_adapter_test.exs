@@ -208,8 +208,13 @@ defmodule Ankole.Plugins.LarkAdapterTest do
   describe "outbound provider constraints" do
     test "classifies missing reply targets by stable Feishu codes only" do
       assert Outbox.target_gone_error?(%FeishuOpenAPI.Error{
-               code: 23_000,
+               code: 230_011,
                msg: "opaque provider text"
+             })
+
+      refute Outbox.target_gone_error?(%FeishuOpenAPI.Error{
+               code: 23_000,
+               msg: "message recalled"
              })
 
       refute Outbox.target_gone_error?(%FeishuOpenAPI.Error{
@@ -609,6 +614,41 @@ defmodule Ankole.Plugins.LarkAdapterTest do
                       }}
     end
 
+    test "reconcile classifies 230011, HTTP 404, and missing message_id 230001 as not found" do
+      %{principal: agent} = agent_fixture()
+      binding_name = "lark-reconcile-not-found"
+      config = chat_config(%{"appID" => "cli_reconcile_not_found"})
+      put_tenant_token(config)
+      on_exit(fn -> delete_tenant_token(config) end)
+
+      assert {:ok, _} =
+               AppConfigure.put_global_by_key(Config.chat_config_key(binding_name), config)
+
+      binding_fixture(agent.uid, binding_name, :ignore)
+
+      outbox = %OutboxEntry{
+        agent_uid: agent.uid,
+        binding_name: binding_name,
+        created_source_entry_id: "om_reconcile_missing",
+        operation: :post
+      }
+
+      for {status, body} <- [
+            {400, %{"code" => 230_011, "msg" => "The message has been withdrawn."}},
+            {404, %{"code" => 10_000, "msg" => "not found"}},
+            {400, %{"code" => 230_001, "msg" => "invalid parameter: message_id"}}
+          ] do
+        stub_lark_requests(self(), fn _request -> {:json, status, body} end)
+        assert :unknown = Outbox.reconcile(outbox)
+      end
+
+      stub_lark_requests(self(), fn _request ->
+        {:json, 400, %{"code" => 230_001, "msg" => "invalid parameter: receive_id_type"}}
+      end)
+
+      assert {:error, %FeishuOpenAPI.Error{code: 230_001}} = Outbox.reconcile(outbox)
+    end
+
     test "a missing reply target falls back with each current chunk and its UUID" do
       parent = self()
 
@@ -616,7 +656,7 @@ defmodule Ankole.Plugins.LarkAdapterTest do
         send(parent, {:lark_chunk_request, request})
 
         if String.ends_with?(request.request_path, "/reply") do
-          {:json, 400, %{"code" => 23_000, "msg" => "message recalled"}}
+          {:json, 400, %{"code" => 230_011, "msg" => "message recalled"}}
         else
           {:json, 200, %{"code" => 0, "data" => %{"message_id" => request.body["uuid"]}}}
         end
@@ -1968,6 +2008,57 @@ defmodule Ankole.Plugins.LarkAdapterTest do
              ] = entry.attachments
 
       assert Repo.aggregate(ActorEvent, :count) == 0
+    end
+
+    test "materialize_attachment short-circuits provider download limits" do
+      %{principal: agent} = agent_fixture()
+      binding_fixture(agent.uid, "lark", :record_only)
+      config = chat_config(%{"appID" => "cli_dl_limit"})
+      put_tenant_token(config)
+      on_exit(fn -> delete_tenant_token(config) end)
+      consumer = Inbound.chat_consumer(adapter_context(agent.uid), config)
+
+      for {key, size, response} <- [
+            {"huge", 101 * 1024 * 1024, nil},
+            {"quota", nil, {400, %{"code" => 234_006, "msg" => "file size limit"}}},
+            {"payload", nil, {413, %{"code" => 0, "msg" => "payload too large"}}}
+          ] do
+        stub_lark_requests(self(), fn request ->
+          assert request.method == :get
+
+          assert request.request_path ==
+                   "/open-apis/im/v1/messages/om_#{key}/resources/#{key}"
+
+          case response do
+            nil -> flunk("oversized file should not call download")
+            {status, body} -> {:json, status, body}
+          end
+        end)
+
+        content = Torque.encode!(%{"file_key" => key, "file_name" => "deck.pdf", "size" => size})
+
+        event =
+          receive_event()
+          |> update_message(fn message ->
+            %{
+              message
+              | "message_id" => "om_#{key}",
+                "message_type" => "file",
+                "content" => content,
+                "mentions" => []
+            }
+          end)
+
+        event = %{event | id: "ev_#{key}"}
+
+        assert {:ok, [%{status: :recorded, signal_entry: entry}]} =
+                 Inbound.handle_message_receive("im.message.receive_v1", event, [consumer])
+
+        assert [%{"materialization_state" => "provider_download_limit"} = attachment] =
+                 entry.attachments
+
+        refute Map.has_key?(attachment, "agent_computer_path")
+      end
     end
 
     test "materializes attachments under their numeric ID with an AnyAscii filename" do

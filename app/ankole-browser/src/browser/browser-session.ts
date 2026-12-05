@@ -389,8 +389,8 @@ export class BrowserSession {
     if (annotate && this.snapshots.entries().length === 0) {
       await this.snapshots.capture(page, { interactive: true })
     }
-    if (annotate) await this.installAnnotations(page)
     try {
+      if (annotate) await this.installAnnotations(page)
       await page.screenshot({ path: outputPath, fullPage: args.full === true })
     } finally {
       if (annotate) await this.removeAnnotations(page)
@@ -531,7 +531,14 @@ export class BrowserSession {
   }
 
   private async removeAnnotations(page: Page): Promise<void> {
-    for (const frame of page.frames()) {
+    if (page.isClosed()) return
+    let frames: Frame[]
+    try {
+      frames = page.frames()
+    } catch {
+      return
+    }
+    for (const frame of frames) {
       await frame
         .locator('[data-ankole-browser-annotation="true"]')
         .evaluateAll(elements => elements.forEach(element => element.remove()))

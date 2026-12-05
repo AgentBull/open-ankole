@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 1.8.1 (2026-12-06)
+
+- Long replies send keepalives while models or tools are quiet. Agents compact long histories sooner, accept summaries without headings, replay completed tool calls, and finish image replies without unnecessary retries. OpenAI-compatible providers retain reasoning and tool call fragments, Claude honors prompt cache directives, and Codex reuses descriptions for images the Agent can access.
+- OpenAnkole recovers stalled Feishu, Lark, Slack, and DingTalk connections. Chat replies retain their thread and resume after partial delivery. Telegram handles forum replies and voice durations correctly, WeCom recovers from expired reply links, and Slack and Lark report attachments that exceed their download limits.
+- Company Brain distinguishes facts that differ by a number or negation, gives recent evidence more weight, and includes page paths and headings in its knowledge chunks to improve recall.
+- Background jobs record progress with fewer writes, and the Office Skills find their bundled playbooks. Console lists keep their counts as filters change, copy buttons handle clipboard errors, and side panels fit the viewport.
+
 ## Version 1.8.0 (2026-12-05)
 
 - Check a saved Feishu or Lark routing rule in the Console. See the bot's identity and activation, whether its chat connection is online, and which chat permissions the app needs for its group message mode. OpenAnkole also restores long connections without acting on stale timers or resetting the retry count before the handshake succeeds.

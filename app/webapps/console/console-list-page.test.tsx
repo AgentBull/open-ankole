@@ -3,12 +3,24 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { loadLocale } from '../common/i18n'
 import { MemoryRouter, Route, Routes } from 'react-router'
-import { RowActions, RowViewAction, SubNav } from './console-list-page'
+import { ResultCount, RowActions, RowViewAction, SubNav } from './console-list-page'
 import { brainObjectPath } from './pages/brain/brain-nav'
 import { BrainObjectDrawer } from './pages/brain/objects'
 
 // Catalogs load on demand; these assertions render translated en-US copy.
 beforeAll(() => loadLocale('en-US'))
+
+describe('ResultCount', () => {
+  test('reserves the live result slot without announcing a count while loading', () => {
+    const pending = renderToStaticMarkup(<ResultCount count={2} pending />)
+    const ready = renderToStaticMarkup(<ResultCount count={2} />)
+
+    expect(pending).toContain('aria-live="polite"')
+    expect(pending).toContain('aria-hidden="true"')
+    expect(pending).not.toContain('2 shown')
+    expect(ready).toContain('2 shown')
+  })
+})
 
 describe('SubNav', () => {
   test('gives sibling resource links a named navigation landmark', () => {

@@ -7,6 +7,7 @@ const CHAT_REASONING_PREFIX: &str = "ankole-aigateway-chat-reasoning:";
 struct ChatReasoning {
     details: Vec<Value>,
     text: String,
+    reasoning_content: String,
     /// Provider `extra_content` of each tool call, keyed by call ID. Gemini
     /// puts its thought signature here and rejects a replayed function call of
     /// the current turn that does not return it.
@@ -15,7 +16,10 @@ struct ChatReasoning {
 
 impl ChatReasoning {
     fn is_empty(&self) -> bool {
-        self.details.is_empty() && self.text.is_empty() && self.tool_call_extra_content.is_empty()
+        self.details.is_empty()
+            && self.text.is_empty()
+            && self.reasoning_content.is_empty()
+            && self.tool_call_extra_content.is_empty()
     }
 
     fn append_delta(&mut self, delta: &Value) -> Result<bool, StreamError> {
@@ -43,6 +47,21 @@ impl ChatReasoning {
             Some(_invalid) => {
                 return Err(invalid_chat_reasoning(
                     "provider reasoning must be a string",
+                ));
+            }
+        }
+
+        match delta.get("reasoning_content") {
+            Some(Value::String(text)) => {
+                self.reasoning_content.push_str(text);
+                appended |= !text.is_empty();
+            }
+            Some(Value::Null) | None => {}
+            Some(_invalid) => {
+                return Err(StreamError::new(
+                    "protocol_error",
+                    "api_resolver",
+                    "provider reasoning_content must be a string",
                 ));
             }
         }
@@ -106,6 +125,12 @@ impl ChatReasoning {
             Value::Array(self.details.clone()),
         );
         payload.insert("reasoning".to_string(), json!(self.text));
+        if !self.reasoning_content.is_empty() {
+            payload.insert(
+                "reasoning_content".to_string(),
+                json!(self.reasoning_content),
+            );
+        }
         if !self.tool_call_extra_content.is_empty() {
             payload.insert(
                 "tool_call_extra_content".to_string(),
@@ -133,6 +158,11 @@ impl ChatReasoning {
             Some(Value::Null) | None => String::new(),
             Some(_invalid) => return None,
         };
+        let reasoning_content = match object.get("reasoning_content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(_invalid) => return None,
+        };
         let tool_call_extra_content = match object.get("tool_call_extra_content") {
             Some(Value::Object(entries)) => entries
                 .iter()
@@ -143,6 +173,7 @@ impl ChatReasoning {
         };
 
         reasoning.text = text;
+        reasoning.reasoning_content = reasoning_content;
         reasoning.tool_call_extra_content = tool_call_extra_content;
         if reasoning.is_empty() {
             return None;
@@ -156,6 +187,7 @@ impl ChatReasoning {
     fn extend(&mut self, mut other: Self) {
         self.details.append(&mut other.details);
         self.text.push_str(&other.text);
+        self.reasoning_content.push_str(&other.reasoning_content);
     }
 
     fn apply_to_message(&self, message: &mut Map<String, Value>) {
@@ -167,6 +199,12 @@ impl ChatReasoning {
         }
         if !self.text.is_empty() {
             message.insert("reasoning".to_string(), json!(self.text));
+        }
+        if !self.reasoning_content.is_empty() {
+            message.insert(
+                "reasoning_content".to_string(),
+                json!(self.reasoning_content),
+            );
         }
     }
 }
@@ -276,8 +314,17 @@ impl ChatState {
 
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tool_call in tool_calls {
-                    events.extend(self.tool_call_delta(context, tool_call));
+                    let index = self.openai_tool_call_index(tool_call)?;
+                    events.extend(self.tool_call_delta(context, index, tool_call));
                 }
+            } else if let Some(invalid) = delta.get("tool_calls")
+                && !invalid.is_null()
+            {
+                return Err(StreamError::new(
+                    "protocol_error",
+                    "api_resolver",
+                    "OpenAI Chat delta.tool_calls must be an array",
+                ));
             }
         }
 
@@ -413,17 +460,79 @@ impl ChatState {
         (item_id, output_index)
     }
 
+    fn openai_tool_call_index(&self, delta: &Value) -> Result<usize, StreamError> {
+        if !delta.is_object() {
+            return Err(StreamError::new(
+                "protocol_error",
+                "api_resolver",
+                "OpenAI Chat tool_call delta must be a JSON object",
+            ));
+        }
+
+        let call_id = delta
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|call_id| !call_id.is_empty());
+
+        match delta.get("index") {
+            Some(Value::Null) | None => {
+                if let Some(cid) = call_id {
+                    let matches: Vec<usize> = self
+                        .tool_calls
+                        .iter()
+                        .filter(|(_idx, call)| call.call_id == cid)
+                        .map(|(idx, _call)| *idx)
+                        .collect();
+                    match matches.as_slice() {
+                        [existing] => Ok(*existing),
+                        [] => match self.tool_calls.keys().next_back() {
+                            None => Ok(0),
+                            Some(last) => last.checked_add(1).ok_or_else(|| {
+                                StreamError::new(
+                                    "protocol_error",
+                                    "api_resolver",
+                                    "OpenAI Chat tool_call index is too large",
+                                )
+                            }),
+                        },
+                        _ambiguous => Err(StreamError::new(
+                            "protocol_error",
+                            "api_resolver",
+                            "ambiguous OpenAI Chat tool_call delta with duplicate call_id",
+                        )),
+                    }
+                } else if let Some(index) = self.tool_calls.keys().next()
+                    && self.tool_calls.len() == 1
+                {
+                    Ok(*index)
+                } else {
+                    Err(StreamError::new(
+                        "protocol_error",
+                        "api_resolver",
+                        "ambiguous OpenAI Chat tool_call delta missing both index and call_id",
+                    ))
+                }
+            }
+            Some(index) => index
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    StreamError::new(
+                        "protocol_error",
+                        "api_resolver",
+                        "OpenAI Chat tool_call index must be a non-negative integer",
+                    )
+                }),
+        }
+    }
+
     pub(super) fn tool_call_delta(
         &mut self,
         context: &ResponseContext,
+        index: usize,
         delta: &Value,
     ) -> Vec<Value> {
         let mut events = Vec::new();
-        let index = delta
-            .get("index")
-            .and_then(Value::as_u64)
-            .map(|value| value as usize)
-            .unwrap_or_else(|| self.tool_calls.len());
         let function = delta.get("function").unwrap_or(&Value::Null);
         let is_new = !self.tool_calls.contains_key(&index);
         let call_id = delta
@@ -1862,4 +1971,51 @@ fn chat_tool_choice(choice: Option<&Value>) -> Option<Value> {
     }
 
     Some(value.clone())
+}
+
+#[cfg(test)]
+mod reasoning_content_replay_tests {
+    use super::*;
+
+    fn test_context() -> ResponseContext {
+        ResponseContext {
+            model: "deepseek-r1".to_string(),
+            request: json!({
+                "__ankole_reasoning_source": {
+                    "provider_type": "openai_compatible",
+                    "model_id": "deepseek-r1",
+                    "provider_id": "compat",
+                    "credential_id": "cred_1"
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replays_reasoning_content_under_original_field_without_concatenating_reasoning() {
+        let ctx = test_context();
+        let mut r = ChatReasoning::default();
+        r.append_delta(&json!({"reasoning_content": "step 1"}))
+            .unwrap();
+        let encoded = r.encoded_content(&ctx).expect("encoded envelope");
+        let item = json!({"type": "reasoning", "encrypted_content": encoded})
+            .as_object()
+            .unwrap()
+            .clone();
+        let decoded = ChatReasoning::decode_item(&item, &ctx).expect("decoded envelope");
+        let mut msg = Map::new();
+        decoded.apply_to_message(&mut msg);
+        assert_eq!(msg.get("reasoning_content"), Some(&json!("step 1")));
+        assert!(!msg.contains_key("reasoning"));
+
+        // Both fields present stay distinct
+        let mut both = ChatReasoning::default();
+        both.append_delta(&json!({"reasoning": "r1", "reasoning_content": "rc1"}))
+            .unwrap();
+        let mut msg2 = Map::new();
+        both.apply_to_message(&mut msg2);
+        assert_eq!(msg2.get("reasoning"), Some(&json!("r1")));
+        assert_eq!(msg2.get("reasoning_content"), Some(&json!("rc1")));
+    }
 }

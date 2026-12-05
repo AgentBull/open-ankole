@@ -946,6 +946,10 @@ defmodule Ankole.AIGateway.ToolSearch do
       "description" => search_tool_description(declaration, deferred, loaded_tools),
       "parameters" => search_parameters(declaration, execution)
     }
+    |> Ankole.Attrs.maybe_put(
+      "cache_control",
+      declaration && Map.get(declaration, "cache_control")
+    )
   end
 
   defp search_parameters(%{"parameters" => %{} = parameters}, :client), do: parameters

@@ -28,6 +28,8 @@ defmodule Ankole.Plugins.SlackAdapterTest do
   alias Ankole.Repo
   alias Ankole.SignalsGateway
   alias Ankole.SignalsGateway.{AdapterContext, InboundBatch, OutboxEntry}
+  alias Ankole.SignalsGateway.{ReplyPresentation, ReplyPreviewAdapter}
+  alias Ankole.SignalsGateway.ReplyPreviewAdapter.Request
   alias SlackOpenAPI.Event
   alias SlackOpenAPI.SocketMode.Dispatcher, as: SocketDispatcher
 
@@ -372,6 +374,51 @@ defmodule Ankole.Plugins.SlackAdapterTest do
       assert [%{"agent_uid" => "agent-1"}, _other] = normalized.mentions
     end
 
+    test "marks oversized Slack files (integer or string) with provider_download_limit during normalization" do
+      consumer = chat_consumer(%{"runtimeBotUserID" => "UBOT"})
+      limit = SlackOpenAPI.download_limit_bytes()
+
+      event =
+        event(%{
+          "channel" => "C1",
+          "channel_type" => "im",
+          "user" => "U1",
+          "ts" => "1700000000.000150",
+          "files" => [
+            %{
+              "id" => "F_OK",
+              "name" => "ok.txt",
+              "url_private" => "https://files.test/ok",
+              "size" => Integer.to_string(limit)
+            },
+            %{
+              "id" => "F_INT",
+              "name" => "big-int.bin",
+              "url_private" => "https://files.test/big-int",
+              "size" => limit + 1
+            },
+            %{
+              "id" => "F_STR",
+              "name" => "big-str.bin",
+              "url_private" => "https://files.test/big-str",
+              "size" => Integer.to_string(limit + 1)
+            }
+          ]
+        })
+
+      assert {:ok, normalized} = Inbound.normalize_message_receive(event, consumer)
+      assert [ok_file, big_int, big_str] = normalized.attachments
+
+      assert ok_file["size"] == limit
+      refute Map.has_key?(ok_file, "materialization_state")
+
+      assert big_int["materialization_state"] == "provider_download_limit"
+      assert is_binary(big_int["restriction"])
+
+      assert big_str["materialization_state"] == "provider_download_limit"
+      assert is_binary(big_str["restriction"])
+    end
+
     test "top-level messages carry no provider thread id" do
       consumer = chat_consumer(%{"runtimeBotUserID" => "UBOT"})
 
@@ -565,6 +612,82 @@ defmodule Ankole.Plugins.SlackAdapterTest do
       assert attachment_id >= 10_000
     end
 
+    test "skips oversized attachment metadata and bounds downloads with understated size" do
+      parent = self()
+      %{principal: agent} = agent_fixture()
+      binding_fixture(agent.uid, "slack", :record_only, adapter: "slack")
+      consumer = Inbound.chat_consumer(adapter_context(agent.uid), chat_config())
+      limit = SlackOpenAPI.download_limit_bytes()
+
+      Req.default_options(
+        plug: fn conn ->
+          assert conn.request_path == "/files/spoofed"
+
+          pending =
+            Repo.get_by!(InboundBatch,
+              agent_uid: agent.uid,
+              binding_name: "slack",
+              signal_channel_id: "slack:C1",
+              batch_state: "open"
+            )
+
+          send(parent, {:pending_entries, pending.entries})
+          chunk = String.duplicate("x", 9 * 1024 * 1024)
+          conn = Plug.Conn.send_chunked(conn, 200)
+          {:ok, conn} = Plug.Conn.chunk(conn, chunk)
+          {:ok, conn} = Plug.Conn.chunk(conn, chunk)
+          {:ok, conn} = Plug.Conn.chunk(conn, chunk)
+          conn
+        end
+      )
+
+      for {suffix, size, timestamp} <- [
+            {"int", limit + 1, "1700000100.000100"},
+            {"str", Integer.to_string(limit + 100), "1700000100.000200"},
+            {"spoofed", "16", "1700000101.000100"}
+          ] do
+        path = if suffix == "spoofed", do: "/files/spoofed", else: "/files/too-big-#{suffix}"
+
+        incoming =
+          event(%{
+            "channel" => "C1",
+            "channel_type" => "channel",
+            "user" => "U1",
+            "text" => "see attached",
+            "ts" => timestamp,
+            "files" => [
+              %{
+                "id" => "F-#{suffix}",
+                "name" => "huge-#{suffix}.bin",
+                "mimetype" => "application/octet-stream",
+                "size" => size,
+                "url_private" => "https://files.slack.com#{path}"
+              }
+            ]
+          })
+
+        incoming = %{incoming | id: "Ev-#{suffix}", raw: %{"envelope_id" => "env-#{suffix}"}}
+
+        assert {:ok, [%{status: :recorded, signal_entry: entry}]} =
+                 Inbound.handle_message_receive("message", incoming, [consumer])
+
+        assert [%{"materialization_state" => "provider_download_limit"} = attachment] =
+                 entry.attachments
+
+        assert attachment["restriction"] =~ "25 MiB"
+        refute Map.has_key?(attachment, "agent_computer_path")
+      end
+
+      assert_receive {:pending_entries, pending}
+
+      assert Enum.any?(pending, fn entry ->
+               entry["metadata"]["attachment_materialization"]["state"] == "pending" and
+                 match?([%{"file_id" => "F-spoofed"}], entry["attachments"])
+             end)
+
+      refute_received {:pending_entries, _other}
+    end
+
     test "Slack actions carry an authorized Principal identity" do
       %{principal: agent} = agent_fixture()
       binding_fixture(agent.uid, "slack", :ignore, adapter: "slack")
@@ -617,6 +740,200 @@ defmodule Ankole.Plugins.SlackAdapterTest do
   end
 
   describe "directory membership ownership" do
+    test "Slack ReplyPreview includes fallback text, preserves retryable 429, emits send_uncertain, and keeps provider_thread_id" do
+      %{principal: agent} = agent_fixture()
+      binding_name = "slack-p7-1"
+      config_key = Config.chat_config_key(binding_name)
+      assert {:ok, _} = AppConfigure.put_global_by_key(config_key, chat_config())
+
+      assert {:ok, _} =
+               SignalsGateway.upsert_binding(%{
+                 agent_uid: agent.uid,
+                 name: binding_name,
+                 adapter: "slack",
+                 filters: %{},
+                 config_ref: "app-config://" <> config_key,
+                 unaddressed_group_message_policy: :ignore,
+                 unmatched_sender_policy: :create_standalone
+               })
+
+      %{actor_event: event} =
+        emit_addressed_actor_event(
+          agent.uid,
+          binding_name,
+          group_entry(%{
+            signal_channel_id: "slack:C_P71",
+            source_entry_id: "p71-msg",
+            provider_thread_id: "1700000.001",
+            explicit: true
+          })
+        )
+
+      parent = self()
+
+      Req.default_options(
+        plug: fn conn ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+          body = Torque.decode!(body)
+
+          if String.ends_with?(conn.request_path, "/chat.postMessage") do
+            send(parent, {:slack_post, body})
+            Req.Test.json(conn, %{"ok" => true, "ts" => "1700001.001", "channel" => "C_P71"})
+          else
+            Req.Test.json(conn, %{"ok" => true, "ts" => body["ts"], "channel" => "C_P71"})
+          end
+        end
+      )
+
+      {:ok, adapter} = ReplyPreviewAdapter.from_module(SlackAdapter.ReplyPreview)
+
+      request = %Request{
+        actor_event: event,
+        presentation: ReplyPresentation.new() |> ReplyPresentation.replace_answer("hello slack"),
+        mode: :working
+      }
+
+      assert {:ok, result} = ReplyPreviewAdapter.update(adapter, request)
+      assert_receive {:slack_post, post_body}
+      assert is_binary(post_body["text"]) and post_body["text"] =~ "hello slack"
+      assert result.reply_preview_checkpoint["provider_thread_id"] == "1700000.001"
+
+      Req.default_options(
+        plug: fn conn ->
+          Req.Test.transport_error(conn, :timeout)
+        end
+      )
+
+      %{actor_event: uncertain_event} =
+        emit_addressed_actor_event(
+          agent.uid,
+          binding_name,
+          group_entry(%{
+            signal_channel_id: "slack:C_P71",
+            source_entry_id: "p71-uncertain",
+            provider_thread_id: nil,
+            explicit: true
+          })
+        )
+
+      uncertain_req = %Request{
+        actor_event: uncertain_event,
+        presentation: ReplyPresentation.new() |> ReplyPresentation.replace_answer("uncertain"),
+        mode: :terminal
+      }
+
+      assert :unknown = ReplyPreviewAdapter.finalize(adapter, uncertain_req)
+
+      assert {:error,
+              {:reply_delivery, :operator_action_required, %{"code" => "slack_delivery_unknown"}}} =
+               ReplyPreviewAdapter.update(adapter, uncertain_req)
+
+      Req.default_options(
+        plug: fn conn ->
+          conn
+          |> Plug.Conn.put_resp_header("retry-after", "2")
+          |> Plug.Conn.put_status(429)
+          |> Req.Test.json(%{"ok" => false, "error" => "ratelimited"})
+        end
+      )
+
+      %{actor_event: rl_event} =
+        emit_addressed_actor_event(
+          agent.uid,
+          binding_name,
+          group_entry(%{
+            signal_channel_id: "slack:C_P71",
+            source_entry_id: "p71-rl",
+            provider_thread_id: nil,
+            explicit: true
+          })
+        )
+
+      assert {:error, {:reply_delivery, :retryable, _}} =
+               ReplyPreviewAdapter.update(adapter, %Request{
+                 actor_event: rl_event,
+                 presentation: ReplyPresentation.new() |> ReplyPresentation.replace_answer("rl"),
+                 mode: :working
+               })
+    end
+
+    test "incremental channel sync preserves persisted channels on mid-sync 429" do
+      %{principal: agent} = agent_fixture()
+      ns = "slack-inc-#{System.unique_integer([:positive])}"
+
+      inc_cfg =
+        chat_config(%{
+          "botToken" => "xoxb-p76-incremental-#{System.unique_integer([:positive])}",
+          "appToken" => "xapp-1-app",
+          "identityProvider" => ns
+        })
+
+      cfg_key = Config.chat_config_key("slack-inc-#{System.unique_integer([:positive])}")
+      assert {:ok, _} = AppConfigure.put_global_by_key(cfg_key, inc_cfg)
+
+      {:ok, binding} =
+        SignalsGateway.upsert_binding(%{
+          agent_uid: agent.uid,
+          name: "slack-inc-binding-#{System.unique_integer([:positive])}",
+          adapter: "slack",
+          filters: %{},
+          config_ref: "app-config://" <> cfg_key,
+          unaddressed_group_message_policy: :ignore,
+          unmatched_sender_policy: :create_standalone
+        })
+
+      member_calls = :counters.new(1, [:atomics])
+
+      Req.default_options(
+        plug: fn conn ->
+          case conn.request_path do
+            "/api/users.conversations" ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "channels" => [
+                  %{"id" => "C_INC_1", "name" => "inc-1", "is_private" => false},
+                  %{"id" => "C_INC_2", "name" => "inc-2", "is_private" => false}
+                ],
+                "response_metadata" => %{"next_cursor" => ""}
+              })
+
+            "/api/users.list" ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "members" => [%{"id" => "U_BOT_INC", "is_bot" => true}],
+                "response_metadata" => %{"next_cursor" => ""}
+              })
+
+            "/api/conversations.members" ->
+              call = :counters.get(member_calls, 1) + 1
+              :counters.add(member_calls, 1, 1)
+              conn = Plug.Conn.fetch_query_params(conn)
+
+              if call == 2 and conn.params["channel"] == "C_INC_2" do
+                conn
+                |> Plug.Conn.put_resp_header("retry-after", "3")
+                |> Plug.Conn.put_status(429)
+                |> Req.Test.json(%{"ok" => false, "error" => "ratelimited"})
+              else
+                Req.Test.json(conn, %{
+                  "ok" => true,
+                  "members" => [],
+                  "response_metadata" => %{"next_cursor" => ""}
+                })
+              end
+          end
+        end
+      )
+
+      assert {:error, %SlackOpenAPI.Error{reason: :rate_limited, retry_after: 3}} =
+               Channels.sync_binding(binding.agent_uid, binding.name)
+
+      assert [_group_id] =
+               AuthZ.external_group_ids(Config.subject_namespace(inc_cfg), :im_group, "C_INC_1")
+
+      assert :counters.get(member_calls, 1) == 2
+    end
+
     test "missing group_external_ids preserves memberships while explicit empty clears them" do
       assert {:ok, group} =
                AuthZ.create_principal_group(%{

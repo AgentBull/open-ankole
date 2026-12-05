@@ -16,6 +16,9 @@ defmodule SlackOpenAPI.SocketMode.Client do
   @fatal_reasons ["invalid_auth", "not_allowed_token_type", "forbidden_team"]
   @default_reconnect_interval_s 15
   @default_reconnect_nonce_s 30
+  @default_ping_interval_ms :timer.seconds(30)
+  @default_max_missed_pongs 3
+  @default_upgrade_timeout_ms :timer.seconds(15)
 
   defstruct client: nil,
             dispatcher: nil,
@@ -28,6 +31,12 @@ defmodule SlackOpenAPI.SocketMode.Client do
             reconnect_timer: nil,
             reconnect_interval_s: @default_reconnect_interval_s,
             reconnect_nonce_s: @default_reconnect_nonce_s,
+            ping_interval_ms: @default_ping_interval_ms,
+            ping_timer: nil,
+            missed_pongs: 0,
+            max_missed_pongs: @default_max_missed_pongs,
+            upgrade_timeout_ms: @default_upgrade_timeout_ms,
+            upgrade_timer: nil,
             dispatch_tasks: %{},
             upgrade_buffer: <<>>,
             upgrade_status: nil,
@@ -72,7 +81,10 @@ defmodule SlackOpenAPI.SocketMode.Client do
       client: Keyword.fetch!(opts, :client),
       dispatcher: Keyword.fetch!(opts, :dispatcher),
       task_supervisor: Keyword.get(opts, :task_supervisor, SlackOpenAPI.EventTaskSupervisor),
-      auto_reconnect: Keyword.get(opts, :auto_reconnect, true)
+      auto_reconnect: Keyword.get(opts, :auto_reconnect, true),
+      ping_interval_ms: Keyword.get(opts, :ping_interval_ms, @default_ping_interval_ms),
+      upgrade_timeout_ms: Keyword.get(opts, :upgrade_timeout_ms, @default_upgrade_timeout_ms),
+      max_missed_pongs: Keyword.get(opts, :max_missed_pongs, @default_max_missed_pongs)
     }
 
     send(self(), :connect)
@@ -102,11 +114,37 @@ defmodule SlackOpenAPI.SocketMode.Client do
     end
   end
 
-  def handle_info(:reconnect, state) do
-    state = clear_reconnect_timer(state)
+  def handle_info({:timeout, ref, :reconnect}, %{reconnect_timer: ref} = state) do
     send(self(), :connect)
-    {:noreply, state}
+    {:noreply, %{state | reconnect_timer: nil}}
   end
+
+  def handle_info({:timeout, ref, :ping}, %{ping_timer: ref, status: :connected} = state) do
+    state = %{state | ping_timer: nil}
+
+    if state.missed_pongs >= state.max_missed_pongs do
+      Logger.warning("slack_openapi Socket Mode pong timeout missed_pongs=#{state.missed_pongs}")
+
+      state
+      |> drop_conn()
+      |> maybe_schedule_reconnect(:ping_timeout)
+    else
+      state = %{state | missed_pongs: state.missed_pongs + 1}
+      state = send_frame({:ping, ""}, state)
+      {:noreply, schedule_ping(state)}
+    end
+  end
+
+  def handle_info({:timeout, ref, :upgrade}, %{upgrade_timer: ref, status: :upgrading} = state) do
+    Logger.warning("slack_openapi Socket Mode upgrade timeout")
+
+    state
+    |> drop_conn()
+    |> maybe_schedule_reconnect(:upgrade_timeout)
+  end
+
+  def handle_info({:timeout, _ref, timer}, state) when timer in [:ping, :reconnect, :upgrade],
+    do: {:noreply, state}
 
   def handle_info({:shutdown_socket, reason}, state), do: {:stop, {:shutdown, reason}, state}
 
@@ -178,7 +216,11 @@ defmodule SlackOpenAPI.SocketMode.Client do
   defp connect(state) do
     with {:ok, endpoint} <- fetch_endpoint(state.client),
          {:ok, scheme, host, port, path} <- parse_url(endpoint),
-         {:ok, conn} <- Mint.HTTP.connect(http_scheme(scheme), host, port, protocols: [:http1]),
+         {:ok, conn} <-
+           Mint.HTTP.connect(http_scheme(scheme), host, port,
+             protocols: [:http1],
+             transport_opts: [keepalive: true]
+           ),
          {:ok, conn, ref} <-
            Mint.WebSocket.upgrade(scheme, conn, path, [{"user-agent", "slack_openapi-elixir/0.1"}]) do
       {:ok,
@@ -187,7 +229,7 @@ defmodule SlackOpenAPI.SocketMode.Client do
          | conn: conn,
            request_ref: ref,
            status: :upgrading,
-           reconnect_attempt: 0,
+           upgrade_timer: start_timer(:upgrade, state.upgrade_timeout_ms),
            reconnect_timer: nil
        }}
     else
@@ -278,7 +320,9 @@ defmodule SlackOpenAPI.SocketMode.Client do
   defp decode_ws_data(data, state) do
     case Mint.WebSocket.decode(state.websocket, data) do
       {:ok, websocket, frames} ->
-        Enum.reduce(frames, %{state | websocket: websocket}, &handle_frame/2)
+        missed_pongs = if frames == [], do: state.missed_pongs, else: 0
+        state = %{state | websocket: websocket, missed_pongs: missed_pongs}
+        Enum.reduce(frames, state, &handle_frame/2)
 
       {:error, websocket, reason} ->
         Logger.warning("slack_openapi Socket Mode decode failed: #{inspect(reason)}")
@@ -311,7 +355,18 @@ defmodule SlackOpenAPI.SocketMode.Client do
       Map.take(hello, ["num_connections", "connection_info", "debug_info"])
 
     emit([:connected], %{duration_ms: 0}, info)
-    %{state | status: :connected, connection_info: info}
+    if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
+    if state.ping_timer, do: Process.cancel_timer(state.ping_timer)
+
+    state = %{
+      state
+      | status: :connected,
+        connection_info: info,
+        reconnect_attempt: 0,
+        upgrade_timer: nil
+    }
+
+    schedule_ping(state)
   end
 
   defp route_envelope(%{"type" => "disconnect", "reason" => "link_disabled"}, state) do
@@ -402,7 +457,7 @@ defmodule SlackOpenAPI.SocketMode.Client do
             :timer.seconds(state.reconnect_interval_s)
           end
 
-        ref = Process.send_after(self(), :reconnect, delay)
+        ref = :erlang.start_timer(delay, self(), :reconnect)
 
         {:schedule,
          %{state | reconnect_attempt: state.reconnect_attempt + 1, reconnect_timer: ref}}
@@ -433,6 +488,8 @@ defmodule SlackOpenAPI.SocketMode.Client do
   end
 
   defp drop_conn(state) do
+    if state.ping_timer, do: Process.cancel_timer(state.ping_timer)
+    if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
     if state.conn, do: Mint.HTTP.close(state.conn)
     Enum.each(Map.keys(state.dispatch_tasks), &Process.demonitor(&1, [:flush]))
 
@@ -441,6 +498,9 @@ defmodule SlackOpenAPI.SocketMode.Client do
       | conn: nil,
         websocket: nil,
         request_ref: nil,
+        ping_timer: nil,
+        upgrade_timer: nil,
+        missed_pongs: 0,
         dispatch_tasks: %{},
         upgrade_buffer: <<>>,
         status: :disconnected,
@@ -448,13 +508,32 @@ defmodule SlackOpenAPI.SocketMode.Client do
     }
   end
 
+  defp schedule_ping(%{status: :connected} = state),
+    do: %{state | ping_timer: start_timer(:ping, state.ping_interval_ms)}
+
+  defp schedule_ping(state), do: state
+
+  defp start_timer(kind, ms) when is_integer(ms) and ms > 0,
+    do: :erlang.start_timer(ms, self(), kind)
+
+  defp start_timer(_kind, _ms), do: nil
+
   defp emit(suffix, measurements, metadata) do
     :telemetry.execute([:slack_openapi, :socket | suffix], measurements, metadata)
   end
 
   defp validate_opts!(opts) when is_list(opts) do
     opts =
-      Keyword.validate!(opts, [:client, :dispatcher, :auto_reconnect, :name, :task_supervisor])
+      Keyword.validate!(opts, [
+        :client,
+        :dispatcher,
+        :auto_reconnect,
+        :name,
+        :task_supervisor,
+        :ping_interval_ms,
+        :upgrade_timeout_ms,
+        :max_missed_pongs
+      ])
 
     unless match?(%Client{}, Keyword.fetch!(opts, :client)),
       do: raise(ArgumentError, ":client must be a SlackOpenAPI.Client")

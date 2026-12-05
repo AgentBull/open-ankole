@@ -129,7 +129,7 @@ export function AutomationJobsPage() {
       </ResourceListPage>
 
       <Sheet open={selectedID !== undefined} onOpenChange={open => !open && closeJob()}>
-        <SheetContent closeLabel={t('common.close')} className="w-full data-[side=right]:sm:max-w-[min(64rem,92vw)]">
+        <SheetContent closeLabel={t('common.close')} className="w-full sm:max-w-[min(64rem,92vw)]">
           <SheetHeader className="gap-3 border-b border-border-subtle pb-6">
             <SheetTitle>{detail.data?.automation_job.label ?? t('console.automation_jobs.detail_title')}</SheetTitle>
             <SheetDescription>

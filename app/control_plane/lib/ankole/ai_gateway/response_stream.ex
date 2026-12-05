@@ -179,6 +179,83 @@ defmodule Ankole.AIGateway.ResponseStream do
     end
   end
 
+  @doc """
+  Spends one read credit and waits for the next public batch while running
+  `on_idle.(acc)` on every `keepalive_ms` interval without consuming additional
+  stream demand.
+  """
+  @spec next_with_keepalive(
+          t(),
+          timeout(),
+          acc,
+          (acc -> {:cont, acc} | {:halt, term()}),
+          timeout()
+        ) ::
+          {:ok, [map()], :continue | terminal_status(), acc}
+          | {:halted, term()}
+          | {:error, term(), acc}
+        when acc: var
+  def next_with_keepalive(
+        %__MODULE__{pid: pid, ref: ref},
+        keepalive_ms,
+        acc,
+        on_idle,
+        timeout \\ :infinity
+      )
+      when is_function(on_idle, 1) do
+    deadline = next_deadline(timeout)
+    monitor = Process.monitor(pid)
+
+    try do
+      case next_read(pid, remaining_timeout(deadline), monitor) do
+        :ok ->
+          await_with_keepalive(ref, monitor, deadline, keepalive_ms, acc, on_idle)
+
+        {:error, :response_stream_collect_timeout} ->
+          {:error, :response_stream_collect_timeout, acc}
+
+        {:error, reason} ->
+          receive do
+            {:ai_gateway_response_stream, ^ref, :events, events, status} ->
+              {:ok, events, status, acc}
+
+            {:DOWN, ^monitor, :process, _pid, down_reason} ->
+              {:error, {:response_stream_closed, down_reason}, acc}
+          after
+            0 -> {:error, reason, acc}
+          end
+      end
+    after
+      Process.demonitor(monitor, [:flush])
+    end
+  end
+
+  defp await_with_keepalive(ref, monitor, deadline, keepalive_ms, acc, on_idle) do
+    remaining_ms = remaining_timeout(deadline)
+    wait_ms = if remaining_ms == 0, do: 0, else: min(keepalive_ms, remaining_ms)
+
+    receive do
+      {:ai_gateway_response_stream, ^ref, :events, events, status} ->
+        {:ok, events, status, acc}
+
+      {:DOWN, ^monitor, :process, _pid, reason} ->
+        {:error, {:response_stream_closed, reason}, acc}
+    after
+      wait_ms ->
+        if remaining_timeout(deadline) == 0 do
+          {:error, :response_stream_collect_timeout, acc}
+        else
+          case on_idle.(acc) do
+            {:cont, next_acc} ->
+              await_with_keepalive(ref, monitor, deadline, keepalive_ms, next_acc, on_idle)
+
+            {:halt, halted} ->
+              {:halted, halted}
+          end
+        end
+    end
+  end
+
   @spec monitor(t()) :: reference()
   def monitor(%__MODULE__{pid: pid}), do: Process.monitor(pid)
 

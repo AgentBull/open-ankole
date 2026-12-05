@@ -28,7 +28,8 @@ defmodule Ankole.Plugins.SlackAdapter.ErrorPolicy do
     })
   end
 
-  def normalize_delivery_result({:error, :slack_partial_delivery}) do
+  def normalize_delivery_result({:error, reason})
+      when reason in [:slack_partial_delivery, :slack_send_uncertain] do
     delivery_error(:operator_action_required, %{"code" => "slack_delivery_unknown"})
   end
 

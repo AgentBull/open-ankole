@@ -12,7 +12,7 @@ defmodule Ankole.E2E.FakeOpenAISkillScenarios do
   @spec tool_call_for(atom(), pos_integer()) :: map() | nil
   def tool_call_for(:skill_view_tool, 1), do: skill_view_tool_call("pdf")
 
-  def tool_call_for(:skill_view_all_tool, 1), do: skill_view_tool_call("jupyter-live-kernel")
+  def tool_call_for(:skill_view_all_tool, 1), do: skill_view_tool_call("proposal-review")
   def tool_call_for(:skill_view_all_tool, 2), do: skill_view_tool_call("pdf")
 
   def tool_call_for(:skill_disabled_tool, 1),

@@ -69,6 +69,8 @@ const sniffBytes = 8192
 try {
   const sniff = []
   let sniffLength = 0
+  let sniffBuf
+  let earlyExited = false
   const lines = []
   let current = []
   let currentLength = 0
@@ -84,6 +86,13 @@ try {
       const take = Math.min(data.length, sniffBytes - sniffLength)
       sniff.push(data.subarray(0, take))
       sniffLength += take
+      if (sniffLength >= sniffBytes) {
+        sniffBuf = Buffer.concat(sniff)
+        if (sniffBuf.includes(0)) {
+          earlyExited = true
+          break
+        }
+      }
     }
     let position = 0
     while (position < data.length) {
@@ -104,11 +113,12 @@ try {
       position = newline + 1
     }
   }
-  if (sawBytes && !endedWithNewline && line >= firstLine && line <= lastLine) {
+  if (!earlyExited && sawBytes && !endedWithNewline && line >= firstLine && line <= lastLine) {
     lines.push(Buffer.concat(current).toString('utf8'))
   }
-  const totalLines = sawBytes ? (endedWithNewline ? line - 1 : line) : 0
-  process.stdout.write(JSON.stringify({ totalLines, lines, sniff: Buffer.concat(sniff).toString('base64') }))
+  const totalLines = earlyExited ? 0 : (sawBytes ? (endedWithNewline ? line - 1 : line) : 0)
+  const outSniff = (sniffBuf ?? Buffer.concat(sniff)).toString('base64')
+  process.stdout.write(JSON.stringify({ totalLines, lines: earlyExited ? [] : lines, sniff: outSniff }))
 } catch (error) {
   if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') process.exit(44)
   console.error(error instanceof Error ? error.message : String(error))

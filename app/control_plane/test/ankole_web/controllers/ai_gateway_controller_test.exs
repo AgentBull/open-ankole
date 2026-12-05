@@ -72,6 +72,28 @@ defmodule AnkoleWeb.AIGatewayControllerTest do
             })
           )
 
+        :delayed_complete ->
+          conn =
+            conn
+            |> put_resp_content_type("text/event-stream")
+            |> send_chunked(200)
+
+          Process.sleep(opts[:delay_ms] || 80)
+
+          "resp_native_delayed"
+          |> AnkoleWeb.AIGatewayControllerTestHelpers.response_sse_events(
+            "gpt-5.5",
+            "after keepalive"
+          )
+          |> Enum.reduce(conn, fn event, conn ->
+            {:ok, conn} = Plug.Conn.chunk(conn, "data: #{Ankole.JSON.encode!(event)}\n\n")
+            conn
+          end)
+          |> then(fn conn ->
+            {:ok, conn} = Plug.Conn.chunk(conn, "data: [DONE]\n\n")
+            conn
+          end)
+
         :created_then_hold ->
           conn =
             conn
@@ -1791,6 +1813,170 @@ defmodule AnkoleWeb.AIGatewayControllerTest do
     assert response =~ "data: [DONE]"
     assert response =~ ~s("id":"resp_native_controller")
     assert_sse_event_names_match_body_types(response)
+  end
+
+  test "native streaming route emits SSE keepalive comments during silent upstream thinking gaps",
+       %{
+         conn: conn
+       } do
+    %{principal: agent} = agent_fixture()
+    prev_keepalive = Application.get_env(:ankole, :ai_gateway_sse_keepalive_ms)
+    Application.put_env(:ankole, :ai_gateway_sse_keepalive_ms, 20)
+
+    on_exit(fn ->
+      if is_nil(prev_keepalive) do
+        Application.delete_env(:ankole, :ai_gateway_sse_keepalive_ms)
+      else
+        Application.put_env(:ankole, :ai_gateway_sse_keepalive_ms, prev_keepalive)
+      end
+    end)
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug:
+           {NativeResponsesUpstreamPlug, test_pid: self(), mode: :delayed_complete, delay_ms: 85},
+         scheme: :http,
+         ip: {127, 0, 0, 1},
+         port: 0}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+
+    assert {:ok, _provider} =
+             ProviderConfigs.create_provider(%{
+               provider_id: "openai-native-controller-keepalive",
+               provider_kind: "openai",
+               base_url: "http://127.0.0.1:#{port}/v1",
+               credential_pool: %{
+                 "entries" => [%{"label" => "Default", "api_key" => "sk-openai"}]
+               },
+               connection_options: %{"transport" => %{}}
+             })
+
+    assert {:ok, _profile} =
+             ModelProfiles.put_model_profile(agent.uid, "primary", %{
+               provider_id: "openai-native-controller-keepalive",
+               model: "gpt-5.5"
+             })
+
+    assert {:ok, api_key} = Tokens.mint_for_agent(agent.uid)
+
+    conn =
+      conn
+      |> put_req_header("authorization", "Bearer #{api_key.api_key}")
+      |> put_req_header("content-type", "application/json")
+      |> post(~p"/api/v1/ai-gateway/responses", %{
+        "model" => "primary",
+        "input" => "hello",
+        "stream" => true
+      })
+
+    assert response = response(conn, 200)
+    assert get_resp_header(conn, "x-accel-buffering") == ["no"]
+    assert response =~ ": keepalive\n\n"
+    assert response =~ "event: response.completed"
+    assert response =~ "data: [DONE]"
+  end
+
+  defmodule ClosedOnKeepaliveAdapter do
+    @moduledoc false
+
+    def read_req_body(%{inner: inner} = state, opts \\ []) do
+      {tag, data, inner} = Plug.Adapters.Test.Conn.read_req_body(inner, opts)
+      {tag, data, %{state | inner: inner}}
+    end
+
+    def get_peer_data(%{inner: inner}), do: Plug.Adapters.Test.Conn.get_peer_data(inner)
+    def get_http_protocol(%{inner: inner}), do: Plug.Adapters.Test.Conn.get_http_protocol(inner)
+
+    def send_chunked(%{inner: inner} = state, status, headers) do
+      {:ok, body, inner} = Plug.Adapters.Test.Conn.send_chunked(inner, status, headers)
+      {:ok, body, %{state | inner: inner}}
+    end
+
+    def send_resp(%{inner: inner} = state, status, headers, body) do
+      {:ok, sent_body, inner} = Plug.Adapters.Test.Conn.send_resp(inner, status, headers, body)
+      {:ok, sent_body, %{state | inner: inner}}
+    end
+
+    def chunk(%{owner: owner, inner: inner} = state, data) do
+      if IO.iodata_to_binary(data) == ": keepalive\n\n" do
+        send(owner, :keepalive_closed)
+        {:error, :closed}
+      else
+        {:ok, body, inner} = Plug.Adapters.Test.Conn.chunk(inner, data)
+        {:ok, body, %{state | inner: inner}}
+      end
+    end
+  end
+
+  test "native streaming route returns Conn and cancels stream when client closes during SSE keepalive" do
+    %{principal: agent} = agent_fixture()
+    prev_keepalive = Application.get_env(:ankole, :ai_gateway_sse_keepalive_ms)
+    Application.put_env(:ankole, :ai_gateway_sse_keepalive_ms, 20)
+
+    on_exit(fn ->
+      if is_nil(prev_keepalive) do
+        Application.delete_env(:ankole, :ai_gateway_sse_keepalive_ms)
+      else
+        Application.put_env(:ankole, :ai_gateway_sse_keepalive_ms, prev_keepalive)
+      end
+    end)
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug:
+           {NativeResponsesUpstreamPlug, test_pid: self(), mode: :delayed_complete, delay_ms: 200},
+         scheme: :http,
+         ip: {127, 0, 0, 1},
+         port: 0}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+
+    assert {:ok, _provider} =
+             ProviderConfigs.create_provider(%{
+               provider_id: "openai-native-controller-keepalive-close",
+               provider_kind: "openai",
+               base_url: "http://127.0.0.1:#{port}/v1",
+               credential_pool: %{
+                 "entries" => [%{"label" => "Default", "api_key" => "sk-openai"}]
+               },
+               connection_options: %{"transport" => %{}}
+             })
+
+    assert {:ok, _profile} =
+             ModelProfiles.put_model_profile(agent.uid, "primary", %{
+               provider_id: "openai-native-controller-keepalive-close",
+               model: "gpt-5.5"
+             })
+
+    assert {:ok, api_key} = Tokens.mint_for_agent(agent.uid)
+
+    conn =
+      Plug.Test.conn(
+        :post,
+        ~p"/api/v1/ai-gateway/responses",
+        Ankole.JSON.encode!(%{
+          "model" => "primary",
+          "input" => "hello",
+          "stream" => true
+        })
+      )
+      |> put_req_header("authorization", "Bearer #{api_key.api_key}")
+      |> put_req_header("content-type", "application/json")
+
+    {Plug.Adapters.Test.Conn, test_state} = conn.adapter
+
+    request = %{
+      conn
+      | adapter: {ClosedOnKeepaliveAdapter, %{owner: self(), inner: test_state}}
+    }
+
+    assert %Plug.Conn{state: :chunked} = @endpoint.call(request, @endpoint.init([]))
+    assert_receive :keepalive_closed
   end
 
   test "native streaming route returns ordinary JSON when upstream fails before ready", %{

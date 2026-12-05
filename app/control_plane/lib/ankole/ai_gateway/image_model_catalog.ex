@@ -32,7 +32,8 @@ defmodule Ankole.AIGateway.ImageModelCatalog do
           required(:provider_tags) => [String.t()],
           required(:provider_slug) => String.t(),
           required(:provider_slugs) => [String.t()],
-          required(:supports_streaming) => boolean()
+          required(:supports_streaming) => boolean(),
+          required(:max_input_references) => non_neg_integer()
         }
 
   @type configuration_error :: :image_model_unavailable | :image_model_catalog_unavailable
@@ -64,7 +65,9 @@ defmodule Ankole.AIGateway.ImageModelCatalog do
          provider_tags: provider_tags,
          provider_slug: hd(provider_slugs),
          provider_slugs: provider_slugs,
-         supports_streaming: Map.get(endpoint, "supports_streaming") == true
+         supports_streaming: Map.get(endpoint, "supports_streaming") == true,
+         max_input_references:
+           matching_endpoints |> Enum.map(&endpoint_max_references/1) |> Enum.max()
        }}
     end
   end
@@ -298,6 +301,15 @@ defmodule Ankole.AIGateway.ImageModelCatalog do
   end
 
   defp references_supported?(_supported, _count), do: false
+
+  defp endpoint_max_references(endpoint),
+    do: max_reference_count(get_in(endpoint, ["supported_parameters", "input_references"]))
+
+  defp max_reference_count(%{"type" => "range", "max" => max}) when is_integer(max) and max >= 0,
+    do: max
+
+  defp max_reference_count(%{"type" => "boolean"}), do: 1
+  defp max_reference_count(_descriptor), do: 0
 
   defp moderation_supported?(_endpoint, tool) when not is_map_key(tool, "moderation"), do: true
   defp moderation_supported?(_endpoint, %{"moderation" => nil}), do: true

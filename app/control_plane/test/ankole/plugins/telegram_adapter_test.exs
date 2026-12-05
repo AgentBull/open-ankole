@@ -384,6 +384,109 @@ defmodule Ankole.Plugins.TelegramAdapterTest do
       assert normalized_topic.provider_thread_id == normalized_topic.signal_channel_id
     end
 
+    test "reports Telegram voice attachment duration in milliseconds" do
+      consumer = consumer("agent-a", "telegram-main")
+      bot = %{id: "77", username: "AnkoleBot"}
+
+      message =
+        private_message(104, "voice memo")
+        |> Map.put("voice", %{
+          "file_id" => "tg-voice",
+          "file_unique_id" => "voice-unique",
+          "duration" => 3,
+          "mime_type" => "audio/ogg"
+        })
+
+      assert {:ok, %{attachments: [%{"duration" => 3_000}]}} =
+               Inbound.normalize_message_receive(telegram_update(10, message, bot), consumer)
+    end
+
+    test "ignores synthetic forum-topic replies while preserving explicit topic replies" do
+      consumer = consumer("agent-a", "telegram-main", %{"botToken" => "test-only-token"})
+      bot = %{id: "77", username: "AnkoleBot"}
+
+      synthetic_created =
+        group_message(104, "top-level topic message")
+        |> Map.merge(%{
+          "message_thread_id" => 9001,
+          "is_topic_message" => true,
+          "reply_to_message" => %{
+            "message_id" => 9001,
+            "forum_topic_created" => %{"name" => "Ops"},
+            "from" => %{"id" => 77, "is_bot" => true}
+          }
+        })
+
+      assert {:ok, ignored_created} =
+               Inbound.normalize_message_receive(
+                 telegram_update(10, synthetic_created, bot),
+                 consumer
+               )
+
+      assert ignored_created.reply_to_source_entry_id == nil
+      refute ignored_created.explicit
+
+      synthetic_thread_match =
+        group_message(105, "another top-level topic message")
+        |> Map.merge(%{
+          "message_thread_id" => 9001,
+          "is_topic_message" => true,
+          "reply_to_message" => %{
+            "message_id" => 9001,
+            "from" => %{"id" => 77, "is_bot" => true}
+          }
+        })
+
+      assert {:ok, ignored_thread} =
+               Inbound.normalize_message_receive(
+                 telegram_update(11, synthetic_thread_match, bot),
+                 consumer
+               )
+
+      assert ignored_thread.reply_to_source_entry_id == nil
+      refute ignored_thread.explicit
+
+      explicit_bot_reply =
+        group_message(106, "following up on your answer")
+        |> Map.merge(%{
+          "message_thread_id" => 9001,
+          "is_topic_message" => true,
+          "reply_to_message" => %{
+            "message_id" => 9055,
+            "from" => %{"id" => 77, "is_bot" => true}
+          }
+        })
+
+      assert {:ok, bot_reply} =
+               Inbound.normalize_message_receive(
+                 telegram_update(12, explicit_bot_reply, bot),
+                 consumer
+               )
+
+      assert bot_reply.reply_to_source_entry_id == "9055"
+      assert bot_reply.explicit
+
+      explicit_human_reply =
+        group_message(107, "replying to teammate")
+        |> Map.merge(%{
+          "message_thread_id" => 9001,
+          "is_topic_message" => true,
+          "reply_to_message" => %{
+            "message_id" => 9056,
+            "from" => %{"id" => 200, "is_bot" => false}
+          }
+        })
+
+      assert {:ok, human_reply} =
+               Inbound.normalize_message_receive(
+                 telegram_update(13, explicit_human_reply, bot),
+                 consumer
+               )
+
+      assert human_reply.reply_to_source_entry_id == "9056"
+      refute human_reply.explicit
+    end
+
     test "rejects channels, bots, anonymous senders, and Business messages" do
       consumer = consumer("agent-a", "telegram-main")
       bot = %{id: "77", username: "AnkoleBot"}
@@ -932,9 +1035,8 @@ defmodule Ankole.Plugins.TelegramAdapterTest do
       assert {:ok, first} = preview_update(request)
       assert first.created_source_entry_id == "900"
 
-      assert first.reply_preview_checkpoint["messages"] == [
-               %{"index" => 0, "message_id" => "900"}
-             ]
+      assert [%{"index" => 0, "message_id" => "900"}] =
+               first.reply_preview_checkpoint["messages"]
 
       assert_received {:telegram_request, "/bot909:preview-secret/sendMessage"}
 

@@ -30,6 +30,8 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
 
   @recent_attachment_window_seconds 120
   @max_backfilled_attachments 3
+  @download_limit_bytes 100 * 1024 * 1024
+  @download_restriction "OpenAnkole downloads Lark attachments up to 100 MiB."
   @post_locale_priority ~w(zh_cn en_us ja_jp)
   @markdown_inline_token ~r/(`+)|!\[[^\]]*\]\(\s*(img_[A-Za-z0-9_-]+)(?:\s+["'][^"']*["'])?\s*\)/u
 
@@ -919,6 +921,7 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
           "file_key" => value,
           "download_type" => download_type(type),
           "resource_type" => type,
+          "size" => fetch_value(content, "size"),
           "name" => optional_text(content, "file_name"),
           "cover_image_key" => optional_text(content, "cover_image_key"),
           "duration" => fetch_value(content, "duration")
@@ -1046,7 +1049,8 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
   end
 
   defp materialize_lark_attachment(%{} = attachment, client, agent_uid) do
-    with source_message_id when is_binary(source_message_id) <- attachment["source_message_id"],
+    with :ok <- downloadable_size(attachment["size"]),
+         source_message_id when is_binary(source_message_id) <- attachment["source_message_id"],
          file_key when is_binary(file_key) <- attachment["file_key"],
          download_type when is_binary(download_type) <- attachment["download_type"],
          {:ok, download} <-
@@ -1054,6 +1058,7 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
              path_params: %{message_id: source_message_id, file_key: file_key},
              query: [type: download_type]
            ),
+         :ok <- downloadable_size(byte_size(download.body)),
          relative_path <- materialized_relative_path(attachment, download),
          lane_path <- Ankole.AgentHomePaths.user_files_lane_path(agent_uid, relative_path),
          {:ok, result} <- WorkerFiles.put("user_files", lane_path, download.body) do
@@ -1066,6 +1071,15 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
       |> put_present("xxh3_128", result["xxh3_128"])
       |> put_present("size", result["size"])
     else
+      {:error, %FeishuOpenAPI.Error{code: code}} when code in [234_006, 234_037] ->
+        restricted_attachment(attachment)
+
+      {:error, %FeishuOpenAPI.Error{http_status: 413}} ->
+        restricted_attachment(attachment)
+
+      {:error, :provider_download_limit} ->
+        restricted_attachment(attachment)
+
       reason ->
         Logging.warning(
           "lark_adapter.attachment.materialization_skipped",
@@ -1092,6 +1106,17 @@ defmodule Ankole.Plugins.LarkAdapter.Inbound do
       )
 
       attachment
+  end
+
+  defp downloadable_size(size) when is_integer(size) and size > @download_limit_bytes,
+    do: {:error, :provider_download_limit}
+
+  defp downloadable_size(_size), do: :ok
+
+  defp restricted_attachment(attachment) do
+    attachment
+    |> Map.put("materialization_state", "provider_download_limit")
+    |> Map.put("restriction", @download_restriction)
   end
 
   defp materialized_relative_path(attachment, download) do

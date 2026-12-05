@@ -171,9 +171,10 @@ defmodule Ankole.AIGateway.HostedTools.ImageGeneration do
              runtime,
              requested_model,
              tool,
-             length(input_references),
+             0,
              catalog_opts
            ),
+         :ok <- validate_edit_route(tool, selection, param_prefix),
          :ok <-
            log_routing(subject_uid, request, tool, tool_index, references, selection, opts),
          runtime = Map.put(runtime, "model", selection.model),
@@ -205,6 +206,7 @@ defmodule Ankole.AIGateway.HostedTools.ImageGeneration do
          "limits" => %{
            "max_decoded_image_bytes" => Artifacts.max_image_bytes(),
            "max_reference_bytes" => 100 * 1024 * 1024,
+           "max_input_references" => selection.max_input_references,
            "max_response_bytes" => @max_response_bytes
          },
          credential_attempt: credential_attempt
@@ -555,6 +557,17 @@ defmodule Ankole.AIGateway.HostedTools.ImageGeneration do
   end
 
   defp validate_action_references(_tool, _references, _param_prefix), do: :ok
+
+  defp validate_edit_route(%{"action" => "edit"}, %{max_input_references: 0}, param_prefix) do
+    {:error,
+     OpenAIError.invalid(
+       "#{param_prefix}.action",
+       "unsupported_value",
+       "The configured image model does not accept input images, so action 'edit' is unavailable."
+     )}
+  end
+
+  defp validate_edit_route(_tool, _selection, _param_prefix), do: :ok
 
   defp upstream_reference(%{"image_url" => url}) do
     %{"type" => "image_url", "image_url" => %{"url" => url}}

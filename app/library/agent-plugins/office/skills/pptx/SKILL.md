@@ -30,7 +30,7 @@ Identify supplied content shape (full document, page-by-page outline/script, exi
 A Playbook adds page organization and presentation grammar for one kind of deck. Before planning the deck, list the PPTX Playbooks:
 
 ```bash
-bun /repo/app/library/agent-plugins/office/tools/list_playbooks.ts pptx
+bun "$ANKOLE_BUILTIN_SKILLS_ROOT/agent-plugins/office/tools/list_playbooks.ts" pptx
 ```
 
 Read the one primary Playbook that best matches the requested deck. Use `poster-infographic` only when the user explicitly requests a poster, infographic, or highly visual single-page or few-page composition. When no Playbook matches, use this Skill alone.

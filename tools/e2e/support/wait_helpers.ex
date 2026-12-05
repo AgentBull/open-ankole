@@ -243,20 +243,57 @@ defmodule Ankole.E2E.WaitHelpers do
 
   @doc """
   Waits until an actor event reaches its durable dead-letter state.
+
+  Pass the last dispatched availability timestamp to drive subsequent retries
+  through the ready-event processor. The SQL sandbox holds notifications until
+  commit, so the test advances each retry to the time persisted by the runtime.
   """
   @spec wait_for_actor_event_dead_letter(map() | port(), Ecto.UUID.t(), integer()) ::
           {:ok, ActorEvent.t()}
-  def wait_for_actor_event_dead_letter(process, actor_event_id, deadline) do
+  @spec wait_for_actor_event_dead_letter(
+          map() | port(),
+          Ecto.UUID.t(),
+          integer(),
+          DateTime.t() | nil
+        ) :: {:ok, ActorEvent.t()}
+  def wait_for_actor_event_dead_letter(
+        process,
+        actor_event_id,
+        deadline,
+        last_available_at \\ nil
+      ) do
+    Process.put(:ankole_e2e_timeout_debug, fn ->
+      "last_dispatched_at=#{inspect(last_available_at)} durable_state=#{inspect(durable_commit_state(actor_event_id))}"
+    end)
+
     case Repo.get(ActorEvent, actor_event_id) do
       %ActorEvent{input_state: "dead_letter", dead_letter_at: %DateTime{}} = event ->
         {:ok, event}
 
-      _other ->
+      event ->
+        last_available_at = dispatch_dead_letter_retry(event, last_available_at)
+
         receive_port_or_wait(process, deadline, fn ->
-          wait_for_actor_event_dead_letter(process, actor_event_id, deadline)
+          wait_for_actor_event_dead_letter(process, actor_event_id, deadline, last_available_at)
         end)
     end
   end
+
+  defp dispatch_dead_letter_retry(
+         %ActorEvent{input_state: "open", available_at: %DateTime{} = available_at} = event,
+         %DateTime{} = last_available_at
+       ) do
+    if DateTime.compare(available_at, last_available_at) != :eq do
+      assert {:ok, %{send_outcome: "sent_or_queued"}} =
+               Ankole.E2E.Harness.process_ready_event_for_actor!(event, available_at)
+
+      available_at
+    else
+      last_available_at
+    end
+  end
+
+  defp dispatch_dead_letter_retry(_event, last_available_at), do: last_available_at
 
   @doc """
   Waits for the final Signal channel mirror row associated with an AI message.
@@ -597,7 +634,9 @@ defmodule Ankole.E2E.WaitHelpers do
         ActorEvent
         |> where([event], event.id == ^actor_event_id)
         |> Repo.all()
-        |> Enum.map(&Map.take(&1, [:id, :source_entry_id, :completed_at])),
+        |> Enum.map(
+          &Map.take(&1, [:id, :source_entry_id, :input_state, :available_at, :completed_at])
+        ),
       deliveries:
         ActorEventDelivery
         |> where([delivery], delivery.actor_event_id == ^actor_event_id)

@@ -11,6 +11,22 @@ defmodule WeComOpenAPI.ErrorTest do
     assert Error.classify(45_009) == :rate_limited
     assert Error.classify(40_029) == :invalid_code
     assert Error.classify(60_111) == :not_found
+    assert Error.classify(846_605) == :req_id_expired
+    assert Error.classify(846_608) == :stream_expired
+  end
+
+  test "respond_fallback? identifies 846605 and 846608 without marking them retryable" do
+    req_expired = Error.from_ack(%{"errcode" => 846_605, "errmsg" => "req_id expired"})
+    stream_expired = Error.from_ack(%{"errcode" => 846_608, "errmsg" => "stream expired"})
+    other = Error.from_ack(%{"errcode" => 45_009, "errmsg" => "rate limited"})
+
+    assert req_expired.reason == :req_id_expired
+    assert stream_expired.reason == :stream_expired
+    assert Error.respond_fallback?(req_expired)
+    assert Error.respond_fallback?(stream_expired)
+    refute Error.respond_fallback?(other)
+    refute Error.retryable?(req_expired)
+    refute Error.retryable?(stream_expired)
   end
 
   test "unknown codes keep their raw integer as the reason" do

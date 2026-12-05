@@ -75,10 +75,9 @@ defmodule Ankole.Brain.AcceptanceTest do
       fresh_effective = Recall.effective_confidence(fresh, forgetting, now)
       stale_effective = Recall.effective_confidence(stale, forgetting, now)
 
-      # Event halflife is 7 days; the design formula is exp(-age/halflife),
-      # so 21 days decays by exp(-3).
+      # Three seven-day half-lives leave one eighth of the original confidence.
       assert_in_delta fresh_effective, 0.8, 0.01
-      assert_in_delta stale_effective, 0.8 * :math.exp(-3), 0.001
+      assert_in_delta stale_effective, 0.8 * :math.pow(0.5, 3), 0.001
 
       # Storage never changes.
       assert Repo.get!(Claim, stale.id).confidence == 0.8

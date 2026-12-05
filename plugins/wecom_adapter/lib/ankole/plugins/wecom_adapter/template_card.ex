@@ -17,7 +17,7 @@ defmodule Ankole.Plugins.WeComAdapter.TemplateCard do
   """
 
   alias Ankole.Plugins.MapHelpers
-  alias Ankole.Plugins.WeComAdapter.Markdown
+  alias Ankole.Plugins.WeComAdapter.{Markdown, Outbox}
   alias Ankole.SignalsGateway.OutboxEntry
   alias WeComOpenAPI.Bot
 
@@ -176,12 +176,15 @@ defmodule Ankole.Plugins.WeComAdapter.TemplateCard do
     String.slice(body, 0, 160)
   end
 
-  defp send_card(client, %{respond_req_id: req_id}, card) when is_binary(req_id) do
-    Bot.reply_template_card(client, req_id, card)
-  end
-
   defp send_card(client, delivery, card) do
-    Bot.send_template_card(client, delivery.chat_target, delivery.chat_type, card)
+    {result, _delivery} =
+      Outbox.with_respond_fallback(
+        delivery,
+        &Bot.reply_template_card(client, &1, card),
+        fn -> Bot.send_template_card(client, delivery.chat_target, delivery.chat_type, card) end
+      )
+
+    result
   end
 
   defp card_result({:ok, ack}, task_id) do
@@ -196,14 +199,7 @@ defmodule Ankole.Plugins.WeComAdapter.TemplateCard do
       |> to_string()
       |> Markdown.to_wecom()
 
-    result =
-      case delivery do
-        %{respond_req_id: req_id} when is_binary(req_id) ->
-          Bot.reply_markdown(client, req_id, content)
-
-        _proactive ->
-          Bot.send_markdown(client, delivery.chat_target, delivery.chat_type, content)
-      end
+    {result, _delivery} = Outbox.send_markdown_step(client, delivery, content)
 
     case result do
       {:ok, ack} ->

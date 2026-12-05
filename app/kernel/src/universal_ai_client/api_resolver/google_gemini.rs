@@ -41,8 +41,8 @@ impl GoogleGeminiState {
                         .unwrap_or_else(|| "{}".to_string());
                     events.extend(self.inner.tool_call_delta(
                         context,
+                        self.inner.next_tool_call_index(),
                         &json!({
-                            "index": self.inner.next_tool_call_index(),
                             "function": {
                                 "name": call.get("name").and_then(Value::as_str).unwrap_or("unknown"),
                                 "arguments": arguments

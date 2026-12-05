@@ -114,7 +114,13 @@ defmodule Ankole.Plugins.TelegramAdapter.ReplyPreview do
       when stage in [:checkpoint, :source_entry],
       do: :telegram_partial_delivery
 
-  def classify_error(_reason, :upsert, true), do: :telegram_partial_delivery
+  def classify_error(reason, :upsert, true) do
+    case ErrorPolicy.normalize_delivery_result({:error, reason}) do
+      {:error, {:reply_delivery, :retryable, _detail}} -> reason
+      _other -> :telegram_partial_delivery
+    end
+  end
+
   def classify_error(:telegram_send_uncertain, :delete, _changed?), do: :telegram_partial_delivery
   def classify_error(reason, _stage, _changed?), do: reason
 

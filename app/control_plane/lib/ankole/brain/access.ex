@@ -123,10 +123,13 @@ defmodule Ankole.Brain.Access do
   """
   @spec filter_current_claims(Ecto.Query.t()) :: Ecto.Query.t()
   def filter_current_claims(query) do
+    now = DateTime.utc_now(:microsecond)
+
     where(
       query,
       [claim],
-      (claim.claim_type == "fact" and is_nil(claim.expired_at)) or
+      (claim.claim_type == "fact" and is_nil(claim.expired_at) and
+         (is_nil(claim.valid_until) or claim.valid_until >= ^now)) or
         (claim.claim_type == "take" and claim.active == true)
     )
   end

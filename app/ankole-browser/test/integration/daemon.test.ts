@@ -141,6 +141,35 @@ describe.skipIf(!enabled)('real daemon, Chromium, dialog, and code lease', () =>
     expect(missing).toMatchObject({ ok: false, error: { code: 'stale_ref' } })
   })
 
+  test('removes screenshot annotations when a later snapshot reference becomes stale', async () => {
+    const opened = await sendBrowserCommand(context, { name: 'open', args: { url: `file://${mainPagePath}` } })
+    expect(opened.ok).toBe(true)
+    try {
+      const snapshot = await sendBrowserCommand(context, { name: 'snapshot', args: { interactive: true } })
+      const contents = String(snapshot.ok ? snapshot.data : '')
+      expect(contents).toContain('Confirm')
+      expect(contents.indexOf('Query')).toBeGreaterThan(contents.indexOf('Confirm'))
+
+      const removed = await sendBrowserCommand(context, {
+        name: 'eval',
+        args: { expression: "document.querySelector('#query').remove()" }
+      })
+      expect(removed.ok).toBe(true)
+      const screenshot = await sendBrowserCommand(context, {
+        name: 'screenshot',
+        args: { path: 'stale-snapshot.png', annotate: true }
+      })
+      expect(screenshot).toMatchObject({ ok: false, error: { code: 'stale_ref' } })
+      const remaining = await sendBrowserCommand(context, {
+        name: 'eval',
+        args: { expression: "document.querySelectorAll('[data-ankole-browser-annotation]').length" }
+      })
+      expect(remaining).toMatchObject({ ok: true, data: 0 })
+    } finally {
+      await sendBrowserCommand(context, { name: 'open', args: { url: `file://${mainPagePath}` } })
+    }
+  })
+
   test('rendered fetch waits for late body text instead of returning Loading as success', async () => {
     const fetched = await sendBrowserCommand(context, {
       name: 'fetch',

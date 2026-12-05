@@ -3,6 +3,107 @@ use serde_json::json;
 use super::*;
 use crate::common::{base64_url_safe_decode, base64_url_safe_encode};
 
+#[test]
+fn openai_chat_joins_indexless_tool_deltas_by_call_id_and_rejects_ambiguity() {
+    let mut resolver = APIResolver::new(
+        APIResolverKind::OpenAIChatCompletions,
+        ResponseContext {
+            model: "deepseek-r1".to_string(),
+            request: json!({"input": "hi"}),
+            stream: Some(true),
+            ..Default::default()
+        },
+    );
+
+    // 1. Preserves reasoning_content
+    let _ = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"reasoning_content": "step 1: think"}, "finish_reason": null}]
+        }))
+        .unwrap();
+
+    // 2. Routes missing index by unique call_id
+    let _ = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": [{"id": "call_a", "function": {"name": "lookup", "arguments": "{\"q\":"}}]}, "finish_reason": null}]
+        }))
+        .unwrap();
+    let _ = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": [{"id": "call_a", "function": {"arguments": "\"rust\"}"}}]}, "finish_reason": null}]
+        }))
+        .unwrap();
+
+    // Some providers emit "stop" after a tool call.
+    let _ = resolver
+        .ingest(json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}]
+        }))
+        .unwrap();
+    let finished = resolver.finish().unwrap();
+    let terminal = finished.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    let output = terminal["response"]["output"].as_array().unwrap();
+    assert!(output.iter().any(|item| item["type"] == "reasoning"));
+    let fc = output
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(fc["call_id"], "call_a");
+    assert_eq!(fc["arguments"], "{\"q\":\"rust\"}");
+
+    // 4. Ambiguous tool_call delta missing both index and call_id with >=2 tool calls -> protocol_error
+    let mut amb = APIResolver::new(
+        APIResolverKind::OpenAIChatCompletions,
+        ResponseContext::default(),
+    );
+    let _ = amb
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "a"}},
+                {"index": 1, "id": "c2", "function": {"name": "b"}}
+            ]}, "finish_reason": null}]
+        }))
+        .unwrap();
+    let err = amb
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": [
+                {"function": {"arguments": "{}"}}
+            ]}, "finish_reason": null}]
+        }))
+        .unwrap_err();
+    assert_eq!(err.code, "protocol_error");
+}
+
+#[test]
+fn openai_chat_rejects_malformed_tool_deltas_and_reasoning() {
+    // Non-object tool_call delta, negative index, and non-string reasoning_content -> protocol_error
+    let mut resolver = APIResolver::new(
+        APIResolverKind::OpenAIChatCompletions,
+        ResponseContext::default(),
+    );
+    let err_non_obj = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": ["bad"]}, "finish_reason": null}]
+        }))
+        .unwrap_err();
+    assert_eq!(err_non_obj.code, "protocol_error");
+
+    let err_neg_idx = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"tool_calls": [{"index": -1, "id": "c1"}]}, "finish_reason": null}]
+        }))
+        .unwrap_err();
+    assert_eq!(err_neg_idx.code, "protocol_error");
+
+    let err_bad_rc = resolver
+        .ingest(json!({
+            "choices": [{"delta": {"reasoning_content": 123}, "finish_reason": null}]
+        }))
+        .unwrap_err();
+    assert_eq!(err_bad_rc.code, "protocol_error");
+}
+
 fn encrypted_send_message_tool() -> Value {
     json!({
         "type": "function",

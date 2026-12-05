@@ -55,7 +55,8 @@ Chat and identity work can share it. `ConnectionSupervisor` runs each connection
 
 Before each connection, the client gets a new Stream ticket. It handles pings,
 disconnects, events, and callbacks. The Stream client acknowledges an event
-after its handler finishes.
+after its handler finishes. It reconnects when the WebSocket upgrade stalls
+or DingTalk stops answering keepalive pings.
 
 A crash before acknowledgement can make DingTalk send the event again. Database
 keys stop that retry from creating duplicate OpenAnkole records.

@@ -77,9 +77,9 @@ Chat and identity work can share a connection when the pair and secret match.
 Conflicting secrets make that connection unavailable. A restart rebuilds the
 in-memory connection list.
 
-The WebSocket client handles reconnects, provider pings, fragments, and event
-dispatch. It acknowledges events after their handlers complete. Provider
-redelivery is safe because host writes are idempotent.
+The WebSocket client reconnects after a stalled upgrade or three unanswered
+pings. It reassembles fragments and acknowledges events after their handlers
+complete. Provider redelivery is safe because host writes are idempotent.
 
 A multi-node deployment instance must assign each application connection to one
 node.
@@ -138,7 +138,8 @@ reference. It does this for every matching chat consumer before the first
 download starts. The adapter then downloads the bytes and stores successful
 downloads through WorkerFiles. It submits `complete` or `failed` with the same
 source entry ID. A failed download keeps the provider reference without a local
-file. Rich posts can carry files in a top-level `files` list beside the text
+file. The adapter records a download restriction when a file exceeds 100 MiB
+or the provider rejects it as too large. Rich posts can carry files in a top-level `files` list beside the text
 and image blocks. The adapter submits these files through the same attachment
 download path, using each file's key and name and the containing message ID.
 

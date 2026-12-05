@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BrowserRouteMaterializer, withoutBrowserMaterialSourceEnv } from '../src/browser-runtime/materializer'
 import { browserSandboxRuntime } from '../src/browser-runtime/sandbox-runtime'
@@ -88,6 +89,43 @@ describe('rendered web_fetch fallback materialization', () => {
 })
 
 describe('persistent Codex browser materialization', () => {
+  test('rejects symlink traversal in .ankole and non-directory browser artifact paths', async () => {
+    const root = await temporaryRoot()
+    const outside = join(root, 'outside')
+    await mkdir(outside, { recursive: true })
+    const scopeWithSymlink = join(root, 'job-symlink')
+    await mkdir(scopeWithSymlink, { recursive: true })
+    await symlink(outside, join(scopeWithSymlink, '.ankole'))
+
+    const materializer = new BrowserRouteMaterializer({
+      root: join(root, 'runtime'),
+      runnerPath: '/bin/true',
+      localChromiumExecutable: '/bin/true'
+    })
+
+    await expect(
+      materializer.materializePersistent({
+        scopeRoot: scopeWithSymlink,
+        artifactRoot: join(scopeWithSymlink, 'browser'),
+        settings: { ssrfFilter: true }
+      })
+    ).rejects.toThrow(/symbolic link/)
+    expect(existsSync(join(outside, 'browser-route.json'))).toBe(false)
+
+    const scopeWithFile = join(root, 'job-file')
+    await mkdir(scopeWithFile, { recursive: true })
+    await writeFile(join(scopeWithFile, 'browser'), 'not a directory')
+
+    await expect(
+      materializer.materializePersistent({
+        scopeRoot: scopeWithFile,
+        artifactRoot: join(scopeWithFile, 'browser'),
+        settings: { ssrfFilter: true }
+      })
+    ).rejects.toThrow(/obstructed by non-directory/)
+    expect(existsSync(join(scopeWithFile, '.ankole', 'browser-route.json'))).toBe(false)
+  })
+
   test('keeps one opaque route and increments generation when final material refreshes', async () => {
     const root = await temporaryRoot()
     const scopeRoot = join(root, 'job')

@@ -10,6 +10,7 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
   @mention_regex ~r/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/
   @recent_attachment_window_seconds 120
   @max_backfilled_attachments 3
+  @download_restriction "OpenAnkole downloads Slack attachments up to 25 MiB."
 
   @spec chat_consumer(AdapterContext.t(), map()) :: map()
   def chat_consumer(%AdapterContext{} = context, config) do
@@ -188,7 +189,7 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
   end
 
   defp emit_pending_attachments(input, consumer, observed_at) do
-    if Ingress.attachments_need_bytes?(consumer.context.agent_uid, input.attachments) do
+    if attachments_need_download?(consumer.context.agent_uid, input.attachments) do
       input
       |> put_attachment_materialization("pending", observed_at)
       |> emit_normalized_message(consumer, false)
@@ -462,9 +463,10 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
               "file_id" => file["id"],
               "name" => file["name"],
               "mimetype" => file["mimetype"],
-              "size" => file["size"],
+              "size" => parse_size(file["size"]),
               "url_private" => file["url_private"]
             })
+            |> enforce_download_limit()
           ]
         end
       end)
@@ -473,9 +475,16 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
   end
 
   defp maybe_materialize_attachments(attachments, message, consumer) do
-    if Ingress.attachments_need_bytes?(consumer.context.agent_uid, attachments),
+    if attachments_need_download?(consumer.context.agent_uid, attachments),
       do: materialize_attachments(attachments, message, consumer),
       else: {:ok, attachments}
+  end
+
+  defp attachments_need_download?(agent_uid, attachments) do
+    attachments =
+      Enum.reject(attachments, &(&1["materialization_state"] == "provider_download_limit"))
+
+    Ingress.attachments_need_bytes?(agent_uid, attachments)
   end
 
   defp put_materialization_result(%{attachments: []} = input, _consumer, _observed_at), do: input
@@ -504,6 +513,13 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
     {:ok, Enum.map(attachments, &materialize_attachment(&1, client, agent_uid))}
   end
 
+  defp materialize_attachment(
+         %{"materialization_state" => "provider_download_limit"} = attachment,
+         _client,
+         _agent_uid
+       ),
+       do: attachment
+
   defp materialize_attachment(attachment, client, agent_uid) do
     with {:ok, download} <- SlackOpenAPI.download(client, attachment["url_private"]),
          relative <- materialized_path(attachment, download.filename),
@@ -518,6 +534,9 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
       |> MapHelpers.put_present("xxh3_128", result["xxh3_128"])
       |> MapHelpers.put_present("size", result["size"])
     else
+      {:error, :file_too_large} ->
+        mark_download_restricted(attachment)
+
       reason ->
         Logging.warning(
           "slack_adapter.attachment.materialization_skipped",
@@ -537,6 +556,35 @@ defmodule Ankole.Plugins.SlackAdapter.Inbound do
 
       attachment
   end
+
+  defp enforce_download_limit(attachment) do
+    case parse_size(attachment["size"]) do
+      size when is_integer(size) ->
+        if size > SlackOpenAPI.download_limit_bytes(),
+          do: mark_download_restricted(attachment),
+          else: attachment
+
+      nil ->
+        attachment
+    end
+  end
+
+  defp mark_download_restricted(attachment) do
+    attachment
+    |> Map.put("materialization_state", "provider_download_limit")
+    |> Map.put("restriction", @download_restriction)
+  end
+
+  defp parse_size(size) when is_integer(size) and size >= 0, do: size
+
+  defp parse_size(size) when is_binary(size) do
+    case Integer.parse(String.trim(size)) do
+      {parsed, ""} when parsed >= 0 -> parsed
+      _invalid -> nil
+    end
+  end
+
+  defp parse_size(_size), do: nil
 
   defp materialized_path(attachment, downloaded_name) do
     Path.join([

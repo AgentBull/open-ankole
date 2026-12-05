@@ -469,6 +469,32 @@ defmodule Ankole.AIGateway.ProgramCallsTest do
                ToolSearch.plan(current_request)
     end
 
+    test "replays plain text from a structured child as an error instead of rejecting the conversation" do
+      tools = [market_tool(["programmatic"], %{"output_schema" => %{"type" => "object"}})]
+      {_provider_request, initial_plan} = plan!(request(tools))
+      code = "const result = await tools.market({}); text(JSON.stringify(result));"
+      interrupted = "Error: Tool execution was interrupted; its result is unknown."
+
+      input =
+        [program_item("prog_interrupted", code, initial_plan.ptc.program.bindings)] ++
+          function_pair("prog_interrupted", "prog_interrupted_c0", "market", %{}, interrupted)
+
+      {loop, _provider_request, _plan} = loop!(request(tools, input))
+      assert {:ok, [job], context, loop} = StreamLoop.take_initial_local_effect(loop)
+
+      assert {:round, _request, [program_output], _loop} =
+               StreamLoop.complete_local_effect(loop, context, ProgramExecution.run_jobs([job]))
+
+      assert %{
+               "type" => "program_output",
+               "call_id" => "prog_interrupted",
+               "status" => "completed",
+               "result" => result
+             } = program_output
+
+      assert Ankole.JSON.decode!(result) == %{"error" => interrupted, "code" => "non_json_output"}
+    end
+
     test "multiple unsettled programs are frozen and resumed together" do
       tools = [market_tool(["programmatic"])]
       {_provider_request, initial_plan} = plan!(request(tools))
@@ -1089,17 +1115,55 @@ defmodule Ankole.AIGateway.ProgramCallsTest do
       assert output["result"] =~ "program exceeded 256 nested tool calls"
     end
 
-    test "initial terminal history is bounded by both item count and encoded bytes" do
-      {loop, _provider_request, _plan} = loop!(request([]))
+    test "continuing terminal history is bounded by item count and bytes while final and image outputs complete" do
+      late_tool =
+        function_tool("late_tool", ["direct"], %{
+          "description" => "late_tool deferred capability",
+          "defer_loading" => true
+        })
 
-      too_many =
-        Enum.map(1..3, fn index ->
-          %{"type" => "message", "role" => "assistant", "content" => "item-#{index}"}
-        end)
+      tools = [late_tool, %{"type" => "tool_search", "execution" => "server"}]
+      {loop, _provider_request, _plan} = loop!(request(tools))
+
+      # Non-continuing terminals finalize directly without tripping continuation history budgets,
+      # including responses carrying large generated-image base64 payloads.
+      large_final = [
+        %{
+          "type" => "image_generation_call",
+          "id" => "ig_large_1",
+          "status" => "completed",
+          "result" => String.duplicate("A", 512)
+        },
+        %{
+          "type" => "image_generation_call",
+          "id" => "ig_large_2",
+          "status" => "completed",
+          "result" => String.duplicate("B", 512)
+        },
+        %{"type" => "message", "role" => "assistant", "content" => "Images ready"}
+      ]
+
+      tight_final_loop = with_limits(loop, provider_history_items: 2, provider_history_bytes: 128)
+
+      assert {:finalize, ^large_final, [], finished} =
+               StreamLoop.intercept_terminal(
+                 tight_final_loop,
+                 "response.completed",
+                 terminal_response(large_final)
+               )
+
+      assert StreamLoop.incomplete_reason(finished) == nil
+
+      # Continuing terminals (with internal search/program/brain calls) still enforce item and byte limits.
+      too_many = [
+        %{"type" => "message", "role" => "assistant", "content" => "item-1"},
+        %{"type" => "message", "role" => "assistant", "content" => "item-2"},
+        search_call("search_too_many", "late_tool")
+      ]
 
       item_limited = with_limits(loop, provider_history_items: 2)
 
-      assert {:finalize, ^too_many, [], item_limited} =
+      assert {:finalize, _public, [], item_limited} =
                StreamLoop.intercept_terminal(
                  item_limited,
                  "response.completed",
@@ -1109,21 +1173,60 @@ defmodule Ankole.AIGateway.ProgramCallsTest do
       assert StreamLoop.incomplete_reason(item_limited) ==
                "provider_history_item_limit_exceeded"
 
-      large = [
-        %{"type" => "message", "role" => "assistant", "content" => String.duplicate("x", 256)}
+      large_continuing = [
+        %{"type" => "message", "role" => "assistant", "content" => String.duplicate("x", 256)},
+        search_call("search_large", "late_tool")
       ]
 
       byte_limited = with_limits(loop, provider_history_bytes: 128)
 
-      assert {:finalize, ^large, [], byte_limited} =
+      assert {:finalize, _public, [], byte_limited} =
                StreamLoop.intercept_terminal(
                  byte_limited,
                  "response.completed",
-                 terminal_response(large)
+                 terminal_response(large_continuing)
                )
 
       assert StreamLoop.incomplete_reason(byte_limited) ==
                "provider_history_byte_limit_exceeded"
+
+      # Generated-image base64 binaries do not consume the continuation byte budget either,
+      # both in replayed input history and in current-round outputs.
+      replayed_image_request =
+        Map.put(request(tools), "input", [
+          %{
+            "type" => "image_generation_call",
+            "id" => "ig_replayed_1",
+            "status" => "completed",
+            "result" => String.duplicate("R", 4_096)
+          },
+          %{"type" => "message", "role" => "user", "content" => "Find a tool"}
+        ])
+
+      {replayed_loop, _provider_request, _plan} = loop!(replayed_image_request)
+
+      image_plus_search = [
+        %{
+          "type" => "image_generation_call",
+          "id" => "ig_continue_1",
+          "status" => "completed",
+          "result" => String.duplicate("C", 4_096),
+          "partial_images" => [String.duplicate("P", 2_048)]
+        },
+        search_call("search_after_image", "late_tool")
+      ]
+
+      image_budget_loop = with_limits(replayed_loop, provider_history_bytes: 2_048)
+
+      assert {:round, _continuation, [search_output], next_loop} =
+               StreamLoop.intercept_terminal(
+                 image_budget_loop,
+                 "response.completed",
+                 terminal_response(image_plus_search)
+               )
+
+      assert search_output["type"] == "tool_search_output"
+      assert StreamLoop.incomplete_reason(next_loop) == nil
     end
 
     test "search output capacity is checked atomically before loading or continuing" do

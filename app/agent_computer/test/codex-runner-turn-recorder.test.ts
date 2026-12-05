@@ -761,6 +761,57 @@ describe('@ankole/agent-computer durable BackgroundAgentJob Turn recorder', () =
     expect(entries).toHaveLength(81)
     expect(trajectory.metadata).toMatchObject({ redacted: true, content_truncated: true })
   })
+
+  it('coalesces item checkpoints and advances an existing progress timer', async () => {
+    const upserts: DecodedUpsert[] = []
+    let now = 1_000
+    const recorder = new BackgroundAgentJobTurnRecorder({
+      jobID: '1000',
+      attempt: 1,
+      actorTurn,
+      checkpointDelayMs: 5_000,
+      itemCheckpointDelayMs: 20,
+      nowMs: () => now,
+      upsert: async request => {
+        upserts.push(decodedUpsert(request))
+        return create(BackgroundAgentJobTurnUpsertResponseSchema, { jobId: request.jobId })
+      }
+    })
+    try {
+      recorder.recordTurnStarted({ threadId: 'thread-1', turn: startedTurn() }, 'agent', '原始任务', 'event-1')
+      await recorder.flush()
+      const baseline = upserts.length
+
+      recorder.handleNotification(
+        notification('turn/diff/updated', {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          diff: 'diff --git a/a.ts b/a.ts\n'
+        })
+      )
+      now += 5
+      for (const id of ['msg-early', 'msg-next']) {
+        recorder.handleNotification(
+          notification('item/completed', {
+            threadId: 'thread-1',
+            turnId: 'turn-1',
+            item: { type: 'agentMessage', id, text: id }
+          })
+        )
+      }
+
+      await Promise.resolve()
+      expect(upserts).toHaveLength(baseline)
+      await Bun.sleep(80)
+      expect(upserts).toHaveLength(baseline + 1)
+      expect(upserts.at(-1)?.turn_items).toEqual([
+        expect.objectContaining({ item_key: 'msg-early' }),
+        expect.objectContaining({ item_key: 'msg-next' })
+      ])
+    } finally {
+      await recorder.flush()
+    }
+  })
 })
 
 function rejectingFixture(rejection: { code: string; message?: string; details?: JSONObject }): {

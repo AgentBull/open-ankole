@@ -153,7 +153,7 @@ export function ResourceListPage({
           {toolbar}
         </div>
       ) : null}
-      {showToolbar && count !== undefined && !isLoading ? <ResultCount count={count} /> : null}
+      {showToolbar && count !== undefined ? <ResultCount count={count} pending={isLoading} /> : null}
       <ErrorBlock error={error} />
 
       {!hasError && isEmpty && !isLoading ? (
@@ -330,11 +330,14 @@ export function CursorPagination({
 }
 
 /** Live row count for a filtered list, so a search reports what it did. */
-export function ResultCount({ count }: { count: number }) {
+export function ResultCount({ count, pending = false }: { count: number; pending?: boolean }) {
   const { t } = useTranslation()
   return (
-    <p aria-live="polite" className="-mt-3 text-sm text-fg-secondary">
-      {t('console.result_count', { count })}
+    <p aria-live="polite" className="-mt-3 grid text-sm text-fg-secondary tabular-nums">
+      <span aria-hidden className="invisible col-start-1 row-start-1">
+        {t('console.result_count', { count: 999 })}
+      </span>
+      {!pending && <span className="col-start-1 row-start-1">{t('console.result_count', { count })}</span>}
     </p>
   )
 }

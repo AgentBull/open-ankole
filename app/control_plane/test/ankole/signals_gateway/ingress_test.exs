@@ -1850,6 +1850,106 @@ defmodule Ankole.SignalsGatewayIngressTest do
       assert Repo.get!(ActorEvent, first_event.id).id == first_event.id
     end
 
+    test "a re-emitted provider entry updates a full addressed batch in place" do
+      %{principal: agent} = agent_fixture()
+      binding_fixture(agent.uid, "bot", :ignore)
+
+      batches =
+        for index <- 1..8 do
+          {:ok, %{status: :accepted, inbound_batch: batch}} =
+            Ingress.emit_entry(
+              agent.uid,
+              "bot",
+              group_entry(%{
+                explicit: true,
+                source_event_id: "evt-batch-#{index}",
+                source_entry_id: "msg-batch-#{index}",
+                text: String.duplicate("x", 500)
+              }),
+              now: DateTime.add(@base_time, index, :millisecond)
+            )
+
+          batch
+        end
+
+      assert [batch_id] = batches |> Enum.map(& &1.id) |> Enum.uniq()
+
+      assert {:ok, %{status: :accepted, inbound_batch: updated}} =
+               Ingress.emit_entry(
+                 agent.uid,
+                 "bot",
+                 group_entry(%{
+                   explicit: true,
+                   source_event_id: "evt-batch-redelivery",
+                   source_entry_id: "msg-batch-8",
+                   text: String.duplicate("x", 500)
+                 }),
+                 now: DateTime.add(@base_time, 100, :millisecond)
+               )
+
+      assert updated.id == batch_id
+      assert length(updated.entries) == 8
+      assert Repo.aggregate(ActorEvent, :count) == 0
+
+      assert {:ok, %{status: :accepted, inbound_batch: next}} =
+               Ingress.emit_entry(
+                 agent.uid,
+                 "bot",
+                 group_entry(%{
+                   explicit: true,
+                   source_event_id: "evt-batch-9",
+                   source_entry_id: "msg-batch-9",
+                   text: "new"
+                 }),
+                 now: DateTime.add(@base_time, 200, :millisecond)
+               )
+
+      assert next.id != batch_id
+      assert Repo.get!(InboundBatch, batch_id).batch_state == "finalized"
+    end
+
+    test "same-sender neutral entry appended to an addressed batch mirrors in the transaction" do
+      %{principal: agent} = agent_fixture()
+      binding_fixture(agent.uid, "bot", :ignore)
+
+      assert {:ok, %{status: :accepted, inbound_batch: batch}} =
+               Ingress.emit_entry(
+                 agent.uid,
+                 "bot",
+                 group_entry(%{
+                   source_event_id: "evt-addr-1",
+                   source_entry_id: "msg-1",
+                   text: "@bot hello",
+                   explicit: true
+                 }),
+                 now: @base_time
+               )
+
+      assert batch.mode == "addressed"
+
+      assert {:ok, %{status: :accepted, inbound_batch: updated, signal_entry: mirror}} =
+               Ingress.emit_entry(
+                 agent.uid,
+                 "bot",
+                 group_entry(%{
+                   source_event_id: "evt-neut-2",
+                   source_entry_id: "msg-2",
+                   text: "and one more detail",
+                   explicit: false
+                 }),
+                 now: DateTime.add(@base_time, 100, :millisecond)
+               )
+
+      assert updated.id == batch.id
+      assert Enum.all?(updated.entries, &(&1["mirrored"] == true))
+      assert mirror.source_entry_id == "msg-2"
+
+      assert Repo.get_by!(Entry,
+               signal_channel_id: updated.signal_channel_id,
+               source_entry_id: "msg-2"
+             )
+    end
+
     test "newer provider state replaces a pending duplicate batch entry" do
       %{principal: agent} = agent_fixture()
       binding_fixture(agent.uid, "bot", :ignore)
@@ -2004,6 +2104,11 @@ defmodule Ankole.SignalsGatewayIngressTest do
 
       assert addressed_batch.mode == "addressed"
       assert addressed_batch.requester_sender_key == "bob"
+
+      assert Repo.get_by!(Entry,
+               signal_channel_id: addressed_batch.signal_channel_id,
+               source_entry_id: "msg-bob-neutral"
+             )
 
       due_at = addressed_batch.available_at
 

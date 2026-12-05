@@ -23,6 +23,8 @@ defmodule WeComOpenAPI.Error do
           | :rate_limited
           | :invalid_code
           | :not_found
+          | :req_id_expired
+          | :stream_expired
           | :ack_timeout
           | :not_connected
           | :transport
@@ -56,6 +58,11 @@ defmodule WeComOpenAPI.Error do
 
   # Target user/department does not exist.
   @not_found_codes [60_111, 60_003]
+
+  # Respond anchor expired/invalid or streaming reply exceeded its 6-minute window.
+  @req_id_expired_codes [846_605]
+  @stream_expired_codes [846_608]
+  @respond_fallback_codes @req_id_expired_codes ++ @stream_expired_codes
 
   @impl true
   def message(%__MODULE__{reason: reason, code: code, message: message}) do
@@ -109,6 +116,8 @@ defmodule WeComOpenAPI.Error do
   def classify(code) when code in @rate_limited_codes, do: :rate_limited
   def classify(code) when code in @invalid_code_codes, do: :invalid_code
   def classify(code) when code in @not_found_codes, do: :not_found
+  def classify(code) when code in @req_id_expired_codes, do: :req_id_expired
+  def classify(code) when code in @stream_expired_codes, do: :stream_expired
   def classify(0), do: :unexpected_shape
   def classify(code) when is_integer(code), do: code
   def classify(_code), do: :unexpected_shape
@@ -123,6 +132,11 @@ defmodule WeComOpenAPI.Error do
     do: true
 
   def retryable?(%__MODULE__{}), do: false
+
+  @doc "Whether a failed reply-anchored write can fall back to proactive `aibot_send_msg`."
+  @spec respond_fallback?(t()) :: boolean()
+  def respond_fallback?(%__MODULE__{code: code, reason: reason}),
+    do: code in @respond_fallback_codes or reason in [:req_id_expired, :stream_expired]
 
   defimpl Inspect do
     import Inspect.Algebra

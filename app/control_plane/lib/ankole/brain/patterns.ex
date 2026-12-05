@@ -61,27 +61,41 @@ defmodule Ankole.Brain.Patterns do
   end
 
   defp evidence_buckets do
-    since = DateTime.add(DateTime.utc_now(), -@window_days * 86_400, :second)
+    now = DateTime.utc_now(:microsecond)
+    since = DateTime.add(now, -@window_days * 86_400, :second)
 
-    Claim
-    |> Claims.current_external_facts()
-    |> where([claim], claim.created_at >= ^since and claim.notability == "high")
-    |> where([claim], not is_nil(claim.object_slug))
-    |> where([claim], not like(claim.object_slug, "analysis/patterns/%"))
-    |> where([claim], not like(claim.object_slug, "analysis/dreaming-%"))
-    |> order_by([claim], desc: claim.created_at, desc: claim.id)
-    |> select([claim], %{
-      object_slug: claim.object_slug,
-      audience_scope: claim.audience_scope,
-      holder: claim.holder,
-      claim: claim.claim,
-      valid_from: claim.valid_from,
-      context: claim.context,
-      provenance: claim.provenance
-    })
+    ranked =
+      Claim
+      |> Claims.current_external_facts()
+      |> Claims.filter_by_valid_until(now)
+      |> where([claim], claim.created_at >= ^since and claim.notability == "high")
+      |> where([claim], not is_nil(claim.object_slug))
+      |> where([claim], not like(claim.object_slug, "analysis/patterns/%"))
+      |> where([claim], not like(claim.object_slug, "analysis/dreaming-%"))
+      |> windows(
+        [claim],
+        recent_facts: [
+          partition_by: claim.audience_scope,
+          order_by: [desc: claim.created_at, desc: claim.id]
+        ]
+      )
+      |> select([claim], %{
+        object_slug: claim.object_slug,
+        audience_scope: claim.audience_scope,
+        holder: claim.holder,
+        claim: claim.claim,
+        valid_from: claim.valid_from,
+        context: claim.context,
+        provenance: claim.provenance,
+        rank: over(row_number(), :recent_facts)
+      })
+
+    ranked
+    |> subquery()
+    |> where([fact], fact.rank <= ^@fact_limit)
+    |> order_by([fact], asc: fact.rank)
     |> Repo.all()
     |> Enum.group_by(& &1.audience_scope)
-    |> Enum.map(fn {scope, facts} -> {scope, Enum.take(facts, @fact_limit)} end)
     |> Enum.filter(fn {_scope, facts} ->
       length(Enum.uniq_by(facts, & &1.object_slug)) >= @min_pages
     end)

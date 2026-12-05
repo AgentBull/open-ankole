@@ -67,6 +67,73 @@ defmodule Ankole.AIGateway.ResponseStreamTest do
     end
   end
 
+  test "next_with_keepalive runs on_idle without issuing extra read credits" do
+    ref = make_ref()
+    {:ok, pid} = CollectorStream.start(self(), ref, [:hold], self())
+    stream = %ResponseStream{pid: pid, ref: ref}
+    outcome = %{status: :completed}
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    assert {:ok, [], {:terminal, ^outcome}, 2} =
+             ResponseStream.next_with_keepalive(stream, 10, 0, fn count ->
+               next = count + 1
+
+               if next == 2 do
+                 send(
+                   self(),
+                   {:ai_gateway_response_stream, ref, :events, [], {:terminal, outcome}}
+                 )
+               end
+
+               {:cont, next}
+             end)
+
+    assert_received {:collector_read, ^pid, 1}
+    refute_received {:collector_read, ^pid, _count}
+  end
+
+  test "next_with_keepalive halts cleanly when on_idle returns {:halt, value}" do
+    ref = make_ref()
+    {:ok, pid} = CollectorStream.start(self(), ref, [:hold], self())
+    stream = %ResponseStream{pid: pid, ref: ref}
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    assert {:halted, :stopped} =
+             ResponseStream.next_with_keepalive(stream, 10, 0, fn count ->
+               if count >= 1, do: {:halt, :stopped}, else: {:cont, count + 1}
+             end)
+  end
+
+  test "next_with_keepalive enforces the deadline and reports when the owner dies" do
+    ref = make_ref()
+    {:ok, pid} = CollectorStream.start(self(), ref, [:hold], self())
+    stream = %ResponseStream{pid: pid, ref: ref}
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    assert {:error, :response_stream_collect_timeout, count} =
+             ResponseStream.next_with_keepalive(
+               stream,
+               10,
+               0,
+               fn count -> {:cont, count + 1} end,
+               50
+             )
+
+    assert count >= 1
+
+    assert {:error, {:response_stream_closed, :killed}, :acc} =
+             ResponseStream.next_with_keepalive(
+               stream,
+               10,
+               :acc,
+               fn acc ->
+                 Process.exit(pid, :kill)
+                 {:cont, acc}
+               end,
+               100
+             )
+  end
+
   test "format_status exposes lifecycle state without request credentials or output" do
     state = %{
       phase: :opening,

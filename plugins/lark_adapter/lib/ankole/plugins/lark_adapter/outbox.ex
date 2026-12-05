@@ -323,7 +323,8 @@ defmodule Ankole.Plugins.LarkAdapter.Outbox do
 
   @doc false
   @spec target_gone_error?(Error.t()) :: boolean()
-  def target_gone_error?(%Error{code: code}), do: code in [23_000, 23_002, 23_006]
+  def target_gone_error?(%Error{code: 230_011}), do: true
+  def target_gone_error?(_error), do: false
 
   defp normalize_send_response({:ok, %{"data" => data} = body}) when is_map(data) do
     {:ok,
@@ -961,5 +962,25 @@ defmodule Ankole.Plugins.LarkAdapter.Outbox do
   defp chat_id_from_channel("lark:" <> encoded), do: URI.decode(encoded)
   defp chat_id_from_channel(value), do: value
 
+  defp error_not_found?(%Error{http_status: 404}), do: true
+
+  defp error_not_found?(%Error{code: 230_001, msg: msg, details: details, raw_body: raw_body}),
+    do:
+      contains_message_id?(msg) or contains_message_id?(details) or contains_message_id?(raw_body)
+
   defp error_not_found?(%Error{} = error), do: target_gone_error?(error)
+
+  defp contains_message_id?(value) when is_binary(value),
+    do: String.contains?(value, "message_id")
+
+  defp contains_message_id?(value) when is_map(value),
+    do:
+      Enum.any?(value, fn {key, field} ->
+        contains_message_id?(key) or contains_message_id?(field)
+      end)
+
+  defp contains_message_id?(value) when is_list(value),
+    do: Enum.any?(value, &contains_message_id?/1)
+
+  defp contains_message_id?(_value), do: false
 end

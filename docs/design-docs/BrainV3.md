@@ -87,6 +87,12 @@ type-owned prefix (`people/`, `companies/`, `concepts/`, ...), a Markdown
 body, and append-only versions. Concurrent edits use an expected content
 hash; a mismatch rejects the write.
 
+Brain prefixes body chunks with the page's slug hierarchy and title, plus the
+nearest Markdown heading within that audience segment. It ignores headings in
+fenced code and keeps each chunk within the configured character and token
+limits. Reconciliation preserves embeddings for chunks whose text and scope
+are unchanged. Self-healing rebuilds older chunks in bounded batches.
+
 The `agent` type and `agents/<uid>` namespace are reserved for the canonical
 pages of this instance's Agent Principals. Only the Principal lifecycle can
 create them, with subtype `internal`. Generic writes, Source projections,
@@ -134,9 +140,11 @@ database check:
   the same grid, and a resolution lifecycle (`graded_*`, `resolved_*`) that
   feeds calibration.
 
-Fact writes run semantic dedup inside the same parent, holder, and audience
-scope. The top cosine neighbor at or above 0.95 merges as a duplicate or
-supersedes when the text changed. When a fact has passed its `valid_until`,
+Brain compares facts within the same parent, holder, audience scope, and
+kind. An exact normalized text match counts as a duplicate even when embeddings
+are unavailable. With embeddings, Brain checks cosine neighbors at or above
+0.95. Differences in polarity, negation, or nonempty numeric sequences keep
+the assertions separate. When a fact has passed its `valid_until`,
 Brain keeps it in history and accepts a fresh assertion of the same fact. If
 an embedding arrives after that date, Brain adds it to the historical record.
 For two current facts with different text, the newer fact can supersede the
@@ -179,18 +187,25 @@ additive scores: an id both routes found carries the sum of both
 contributions. The fused score then multiplies through the ranking factors:
 
 - Facts: effective confidence under time decay,
-  `confidence * exp(-age / halflife)`, with per-kind halflives from
+  `confidence * 0.5^(age / halflife)`, with per-kind halflives from
   `brain.forgetting`. Takes use their weight.
 - Chunks: a graph adjacency boost for pages linked to at least two hits,
   recency from the page's effective date, and salience from emotional weight
   and take density.
-- An optional cross-encoder rerank over the fused chunk candidates when
-  `brain.rerank_model` is configured; a timeout keeps the fusion order.
+- When `brain.rerank_model` is configured, a cross-encoder reranks the
+  disclosable candidates in each arm. Claim confidence or take weight applies
+  after reranking. A timeout keeps the prior order.
+
+When passages are available, recall first uses at most 40% of its result
+budget for claims. It fills the rest with passages, then uses any leftover
+space for more claims. Experts' freshness contribution halves after 62 days.
 
 `context_pack` assembles the ambient injection for a turn: cards for the
 resolved entities and channel, current facts first, under a fixed budget.
 An entity card excludes facts whose `valid_until` has passed before ranking
-its candidates. The stored fact remains available in its history.
+its candidates. The stored fact remains available in its history. Dreaming
+loads at most 40 recent, time-valid facts per audience when it looks for
+cross-page patterns.
 
 ## Tools
 

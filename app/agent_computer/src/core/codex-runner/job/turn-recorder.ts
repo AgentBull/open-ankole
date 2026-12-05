@@ -37,6 +37,7 @@ import { errorMessage } from '../../../common/errors'
 // Coalesce event bursts before a progress checkpoint. flush() still bypasses
 // this delay at every durability boundary.
 const checkpointDelayMs = ms('5s')
+const itemCheckpointDelayMs = ms('1s')
 type RuntimeTurn = {
   runtimeThreadID: string
   runtimeTurnID: string
@@ -93,7 +94,7 @@ type PendingCollaborationCall = {
 export class BackgroundAgentJobTurnRecorder {
   private readonly turns = new Map<string, RuntimeTurn>()
   private readonly pendingCollaborationCalls = new Map<string, PendingCollaborationCall>()
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly timers = new Map<string, { timer: ReturnType<typeof setTimeout>; dueAt: number }>()
   private tail: Promise<void> = Promise.resolve()
   private checkpointError: unknown
 
@@ -106,6 +107,8 @@ export class BackgroundAgentJobTurnRecorder {
         request: RPCRequestInit<'background_agent_job.turn.upsert'>
       ) => Promise<BackgroundAgentJobTurnUpsertResponse>
       checkpointDelayMs?: number
+      itemCheckpointDelayMs?: number
+      nowMs?: () => number
       turnTrace?: WorkerTurnTrace
     }
   ) {}
@@ -284,8 +287,8 @@ export class BackgroundAgentJobTurnRecorder {
   }
 
   async flush(): Promise<void> {
-    for (const [turnID, timer] of this.timers) {
-      clearTimeout(timer)
+    for (const [turnID, entry] of this.timers) {
+      clearTimeout(entry.timer)
       this.timers.delete(turnID)
       const turn = this.turns.get(turnID)
       if (turn) this.enqueueCheckpoint(turn)
@@ -334,11 +337,11 @@ export class BackgroundAgentJobTurnRecorder {
     if (item.type === 'collabAgentToolCall') {
       if (this.pendingCollaborationCalls.has(id)) return
       turn.activeItem = { id, ...identity }
-      this.markDirty(turn, true)
+      this.markDirty(turn, false, this.itemDelayMs())
       return
     }
     turn.activeItem = { id, ...identity }
-    this.markDirty(turn, true)
+    this.markDirty(turn, false, this.itemDelayMs())
   }
 
   private completeItem(params: JSONObject): void {
@@ -354,7 +357,7 @@ export class BackgroundAgentJobTurnRecorder {
     if (rawItem.type === 'collabAgentToolCall') {
       if (turn.activeItem?.id === id) {
         turn.activeItem = undefined
-        this.markDirty(turn, true)
+        this.markDirty(turn, false, this.itemDelayMs())
       }
       return
     }
@@ -373,7 +376,7 @@ export class BackgroundAgentJobTurnRecorder {
     const alreadyEnqueued = turn.enqueuedItemKeys.has(key)
     if (alreadyEnqueued && turn.activeItem?.id === id) {
       turn.activeItem = undefined
-      this.markDirty(turn, true)
+      this.markDirty(turn, false, this.itemDelayMs())
     }
     if (alreadyEnqueued) return
     const changed = JSON.stringify(turn.items.get(key)) !== JSON.stringify(item)
@@ -383,7 +386,7 @@ export class BackgroundAgentJobTurnRecorder {
     const cleared = turn.activeItem?.id === id
     if (cleared) turn.activeItem = undefined
     if (changed || tracked || cleared || redacted !== turn.redacted || truncated !== turn.contentTruncated) {
-      this.markDirty(turn, true)
+      this.markDirty(turn, false, this.itemDelayMs())
     }
   }
 
@@ -635,22 +638,33 @@ export class BackgroundAgentJobTurnRecorder {
     return sanitized.value
   }
 
-  private markDirty(turn: RuntimeTurn, immediate: boolean): void {
+  private itemDelayMs(): number {
+    if (this.input.itemCheckpointDelayMs !== undefined) return this.input.itemCheckpointDelayMs
+    if (this.input.checkpointDelayMs !== undefined) return Math.min(this.input.checkpointDelayMs, itemCheckpointDelayMs)
+    return itemCheckpointDelayMs
+  }
+
+  private markDirty(turn: RuntimeTurn, immediate: boolean, delayMs?: number): void {
     turn.dirty = true
+    const existing = this.timers.get(turn.runtimeTurnID)
     if (immediate) {
-      const timer = this.timers.get(turn.runtimeTurnID)
-      if (timer) clearTimeout(timer)
-      this.timers.delete(turn.runtimeTurnID)
+      if (existing) {
+        clearTimeout(existing.timer)
+        this.timers.delete(turn.runtimeTurnID)
+      }
       this.enqueueCheckpoint(turn)
       return
     }
-    if (this.timers.has(turn.runtimeTurnID)) return
+    const effectiveDelayMs = delayMs ?? this.input.checkpointDelayMs ?? checkpointDelayMs
+    const newDueAt = (this.input.nowMs?.() ?? Date.now()) + effectiveDelayMs
+    if (existing && newDueAt >= existing.dueAt) return
+    if (existing) clearTimeout(existing.timer)
     const timer = setTimeout(() => {
       this.timers.delete(turn.runtimeTurnID)
       this.enqueueCheckpoint(turn)
-    }, this.input.checkpointDelayMs ?? checkpointDelayMs)
+    }, effectiveDelayMs)
     timer.unref?.()
-    this.timers.set(turn.runtimeTurnID, timer)
+    this.timers.set(turn.runtimeTurnID, { timer, dueAt: newDueAt })
   }
 
   private enqueueCheckpoint(turn: RuntimeTurn): void {

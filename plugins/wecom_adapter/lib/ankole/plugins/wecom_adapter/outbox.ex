@@ -22,6 +22,7 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
 
   @behaviour Ankole.SignalsGateway.OutboxAdapter
 
+  alias Ankole.Logging
   alias Ankole.Plugins.MapHelpers
   alias Ankole.Plugins.WeComAdapter.Config
   alias Ankole.Plugins.WeComAdapter.ConnectionOwner
@@ -85,9 +86,11 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
   defp send_markdown_chunks(client, delivery, chunks, outbox) do
     chunks
     |> Enum.with_index()
-    |> Enum.reduce_while([], fn {chunk, index}, results ->
-      case send_markdown(client, delivery, chunk) do
-        {:ok, ack} -> {:cont, [send_record(ack, outbox, index) | results]}
+    |> Enum.reduce_while({[], delivery}, fn {chunk, index}, {results, current_delivery} ->
+      {result, next_delivery} = send_markdown_step(client, current_delivery, chunk)
+
+      case result do
+        {:ok, ack} -> {:cont, {[send_record(ack, outbox, index) | results], next_delivery}}
         {:error, _reason} when results != [] -> {:halt, :unknown}
         {:error, _reason} = error -> {:halt, error}
       end
@@ -95,7 +98,7 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
     |> case do
       :unknown -> :unknown
       {:error, _reason} = error -> error
-      results -> {:ok, combined_result(Enum.reverse(results))}
+      {results, _delivery} -> {:ok, combined_result(Enum.reverse(results))}
     end
   end
 
@@ -128,6 +131,7 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
       |> Bot.reply_media(delivery.respond_req_id, media_type, media_id)
       |> case do
         {:ok, ack} -> {:ok, send_record(ack, outbox, 0)}
+        {:error, %Error{} = error} -> normalize_media_error(error)
         {:error, _reason} = error -> error
       end
       |> normalize_delivery_result()
@@ -136,6 +140,16 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
 
   defp ensure_respond_channel(%{respond_req_id: req_id}) when is_binary(req_id), do: :ok
   defp ensure_respond_channel(_delivery), do: {:error, :no_reply_anchor}
+
+  defp normalize_media_error(%Error{} = error) do
+    if Error.respond_fallback?(error) do
+      {:error,
+       {:reply_delivery, :operator_action_required,
+        %{"code" => "respond_window_expired_for_media", "errcode" => error.code}}}
+    else
+      {:error, error}
+    end
+  end
 
   defp read_attachment(attachment, agent_uid) do
     with relative_path when is_binary(relative_path) <-
@@ -167,13 +181,38 @@ defmodule Ankole.Plugins.WeComAdapter.Outbox do
 
   # send primitives
 
-  defp send_markdown(client, %{respond_req_id: req_id}, chunk) when is_binary(req_id) do
-    Bot.reply_markdown(client, req_id, chunk)
+  @doc false
+  def send_markdown_step(client, delivery, chunk) do
+    with_respond_fallback(
+      delivery,
+      &Bot.reply_markdown(client, &1, chunk),
+      fn -> Bot.send_markdown(client, delivery.chat_target, delivery.chat_type, chunk) end
+    )
   end
 
-  defp send_markdown(client, delivery, chunk) do
-    Bot.send_markdown(client, delivery.chat_target, delivery.chat_type, chunk)
+  @doc false
+  def with_respond_fallback(%{respond_req_id: req_id} = delivery, reply, proactive)
+      when is_binary(req_id) do
+    case reply.(req_id) do
+      {:error, %Error{} = error} = failure ->
+        if Error.respond_fallback?(error) do
+          Logging.warning(
+            "wecom_adapter.delivery.respond_fallback_proactive",
+            "WeCom reply window expired. Sending through the proactive channel.",
+            %{code: error.code, reason: error.reason}
+          )
+
+          {proactive.(), %{delivery | respond_req_id: nil}}
+        else
+          {failure, delivery}
+        end
+
+      result ->
+        {result, delivery}
+    end
   end
+
+  def with_respond_fallback(delivery, _reply, proactive), do: {proactive.(), delivery}
 
   # The ack frame is not documented to carry a provider message id; use it when
   # present and otherwise record a synthetic id derived from the outbox key so

@@ -3,7 +3,7 @@ defmodule Ankole.Brain.PatternsTest do
 
   alias Ankole.AppConfigure
   alias Ankole.Brain.{Claims, Markdoc, Objects, Patterns, Recall, SchemaPacks}
-  alias Ankole.Brain.Schemas.{Link, Object, ObjectVersion}
+  alias Ankole.Brain.Schemas.{Claim, Link, Object, ObjectVersion}
 
   setup context do
     allow_cache_database_access()
@@ -113,6 +113,20 @@ defmodule Ankole.Brain.PatternsTest do
     end
 
     assert %{status: :ok, pages: 0, buckets: 0} = Patterns.run()
+    assert requests(context.state) == []
+  end
+
+  test "excludes facts whose page was deleted or whose validity ended", context do
+    [deleted_slug, expired_slug | _live_slugs] = context.slugs
+    assert {:ok, _object} = Objects.soft_delete(deleted_slug)
+
+    past = DateTime.add(DateTime.utc_now(:microsecond), -1, :hour)
+
+    Repo.update_all(from(claim in Claim, where: claim.object_slug == ^expired_slug),
+      set: [valid_until: past]
+    )
+
+    assert %{status: :ok, pages: 0, buckets: 0, errors: []} = Patterns.run()
     assert requests(context.state) == []
   end
 

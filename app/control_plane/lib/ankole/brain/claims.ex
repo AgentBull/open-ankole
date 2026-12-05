@@ -13,6 +13,7 @@ defmodule Ankole.Brain.Claims do
   import Ecto.Query, warn: false
 
   alias Ankole.Brain.Access
+  alias Ankole.Brain.Claims.Dedup
   alias Ankole.Brain.Embeddings
   alias Ankole.Brain.Objects
   alias Ankole.Brain.Schemas.Claim
@@ -25,7 +26,6 @@ defmodule Ankole.Brain.Claims do
   @notabilities ~w(high medium low)
   @resolution_qualities ~w(correct incorrect partial unresolvable)
 
-  # GBrain semantic dedup: top cosine at or above this merges.
   @dedup_threshold 0.95
   @dedup_candidate_limit 5
 
@@ -131,8 +131,8 @@ defmodule Ankole.Brain.Claims do
   Returns `{:ok, %{claim: claim, status: status}}` where status is
   `:inserted`, `:duplicate` (an equal current fact already exists), or
   `:superseded` (the new fact replaced a semantically equal one with
-  different text). When no embedding model is available the write degrades:
-  dedup is skipped and the row's vector state stays untried.
+  different text). Exact matches still deduplicate when the embedding model
+  is unavailable, and a new row's vector state stays untried.
   """
   @spec write_fact(map(), writer(), keyword()) ::
           {:ok, %{claim: Claim.t(), status: atom()}} | {:error, term()}
@@ -154,7 +154,7 @@ defmodule Ankole.Brain.Claims do
 
       repo.transact(fn repo ->
         now = DateTime.utc_now(:microsecond)
-        prepared_embedding = if dedup?, do: {embedding, signature}
+        prepared_embedding = if dedup?, do: {embedding, signature}, else: :skip
 
         case find_dedup_action(repo, attrs, prepared_embedding, now) do
           {:duplicate, existing} ->
@@ -506,8 +506,7 @@ defmodule Ankole.Brain.Claims do
   # Callers that hold a transaction or a row lock prepare the embedding
   # first and pass `embedding: {vector, signature}`, so the final commit
   # stays free of network I/O. `embed: false` (source learning) defers the
-  # vector to Self-healing entirely and skips dedup, because a nil embedding
-  # has nothing to compare. The default embeds here, which runs before any
+  # vector to Self-healing. The default embeds here, which runs before any
   # transaction this module opens.
   defp resolve_embedding(text, opts) do
     case Keyword.fetch(opts, :embedding) do
@@ -519,39 +518,90 @@ defmodule Ankole.Brain.Claims do
     end
   end
 
-  defp find_dedup_action(_repo, _attrs, nil, _now), do: :insert
-  defp find_dedup_action(_repo, _attrs, {nil, _signature}, _now), do: :insert
-  defp find_dedup_action(_repo, _attrs, {_embedding, nil}, _now), do: :insert
+  defp find_dedup_action(_repo, _attrs, :skip, _now), do: :insert
 
-  defp find_dedup_action(repo, attrs, {embedding, signature}, now) do
+  defp find_dedup_action(repo, attrs, embedding, now) do
     valid_until = attrs[:valid_until]
 
-    with true <- is_nil(valid_until) or DateTime.compare(valid_until, now) != :lt,
-         [{top, similarity} | _rest] when similarity >= @dedup_threshold <-
-           dedup_candidates(repo, attrs, embedding, signature, now) do
-      cond do
-        normalized_text(top.claim) == normalized_text(attrs[:claim]) -> {:duplicate, top}
-        top.kind == attrs[:kind] -> {:supersede, top}
-        true -> {:duplicate, top}
+    if is_nil(valid_until) or DateTime.compare(valid_until, now) != :lt do
+      candidates =
+        Claim
+        |> current_external_facts()
+        |> filter_by_valid_until(now)
+        |> where([claim], claim.kind == ^attrs[:kind])
+        |> where([claim], claim.holder == ^attrs[:holder])
+        |> where([claim], claim.audience_scope == ^attrs[:audience_scope])
+        |> parent_filter(attrs)
+        |> exclude_dedup_claim(attrs[:exclude_id])
+
+      exact_candidates = earlier_dedup_claims(candidates, attrs[:exact_before])
+
+      case find_exact_text_candidate(repo, exact_candidates, attrs[:claim]) do
+        %Claim{} = exact -> {:duplicate, exact}
+        nil -> find_semantic_candidate(repo, candidates, attrs[:claim], embedding)
       end
     else
-      _no_match -> :insert
+      :insert
     end
   end
 
-  defp dedup_candidates(repo, attrs, embedding, signature, now) do
-    Claim
-    |> current_external_facts()
-    |> filter_by_valid_until(now)
-    |> where([claim], claim.holder == ^attrs[:holder])
-    |> where([claim], claim.audience_scope == ^attrs[:audience_scope])
-    |> where([claim], not is_nil(claim.embedding))
-    |> where([claim], claim.embedding_signature == ^signature)
-    |> parent_filter(attrs)
-    |> order_by([claim], fragment("? <=> ?", claim.embedding, ^embedding))
-    |> limit(@dedup_candidate_limit)
-    |> select([claim], {claim, fragment("1 - (? <=> ?)", claim.embedding, ^embedding)})
-    |> repo.all()
+  defp exclude_dedup_claim(query, nil), do: query
+
+  defp exclude_dedup_claim(query, claim_id),
+    do: where(query, [claim], claim.id != ^claim_id)
+
+  defp earlier_dedup_claims(query, nil), do: query
+
+  defp earlier_dedup_claims(query, {created_at, claim_id}) do
+    where(
+      query,
+      [claim],
+      claim.created_at < ^created_at or
+        (claim.created_at == ^created_at and claim.id < ^claim_id)
+    )
+  end
+
+  defp find_exact_text_candidate(repo, candidates, text) do
+    target_text = Dedup.normalized_text(text)
+
+    candidates
+    |> where(
+      [claim],
+      fragment(
+        "lower(btrim(regexp_replace(?, '\\s+', ' ', 'g'))) = ?",
+        claim.claim,
+        ^target_text
+      )
+    )
+    |> order_by([claim], desc: claim.created_at, desc: claim.id)
+    |> limit(1)
+    |> repo.one()
+  end
+
+  defp find_semantic_candidate(_repo, _candidates, _text, {embedding, signature})
+       when is_nil(embedding) or is_nil(signature),
+       do: :insert
+
+  defp find_semantic_candidate(repo, candidates, text, {embedding, signature}) do
+    nearest =
+      candidates
+      |> where([claim], not is_nil(claim.embedding) and claim.embedding_signature == ^signature)
+      |> order_by([claim], fragment("? <=> ?", claim.embedding, ^embedding))
+      |> limit(@dedup_candidate_limit)
+      |> select([claim], {claim, fragment("1 - (? <=> ?)", claim.embedding, ^embedding)})
+      |> repo.all()
+
+    case Enum.find(nearest, fn {candidate, similarity} ->
+           similarity >= @dedup_threshold and Dedup.safe_semantic_match?(candidate.claim, text)
+         end) do
+      {candidate, _similarity} ->
+        if Dedup.normalized_text(candidate.claim) == Dedup.normalized_text(text),
+          do: {:duplicate, candidate},
+          else: {:supersede, candidate}
+
+      nil ->
+        :insert
+    end
   end
 
   defp attach_current_embedding(
@@ -577,7 +627,9 @@ defmodule Ankole.Brain.Claims do
       kind: claim.kind,
       holder: claim.holder,
       audience_scope: claim.audience_scope,
-      valid_until: claim.valid_until
+      valid_until: claim.valid_until,
+      exclude_id: claim.id,
+      exact_before: {claim.created_at, claim.id}
     }
 
     case find_dedup_action(repo, attrs, {embedding, signature}, now) do
@@ -682,13 +734,6 @@ defmodule Ankole.Brain.Claims do
   end
 
   defp maybe_console_search(query, _term), do: query
-
-  defp normalized_text(text) do
-    text
-    |> String.downcase()
-    |> String.replace(~r/\s+/u, " ")
-    |> String.trim()
-  end
 
   defp insert_fact(repo, attrs, embedding, signature, writer, opts) do
     now = DateTime.utc_now(:microsecond)

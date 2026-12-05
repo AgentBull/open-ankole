@@ -19,7 +19,7 @@ defmodule Ankole.Brain.Experts do
   alias Ankole.Repo
 
   @default_limit 5
-  @freshness_halflife_days 90
+  @freshness_halflife_days 62
 
   @type disclosure :: Ankole.Brain.Access.disclosure()
 
@@ -75,7 +75,7 @@ defmodule Ankole.Brain.Experts do
       |> Enum.map(fn claim ->
         reference = claim.valid_from || now
         age_days = max(DateTime.diff(now, reference, :second) / 86_400, 0.0)
-        :math.exp(-age_days / @freshness_halflife_days)
+        Recall.halflife_decay(age_days, @freshness_halflife_days)
       end)
       |> Enum.sum()
 

@@ -79,6 +79,59 @@ defmodule DingTalkOpenAPI.Stream.ClientTest do
     assert Client.status(pid) == :connected
   end
 
+  test "ignores stale ref-tagged timer messages and triggers upgrade_timeout on active timer" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, {_address, port}} = :inet.sockname(listener)
+    parent = self()
+    previous = Process.flag(:trap_exit, true)
+
+    server =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+        assert {:ok, _request} = recv_until_headers(socket)
+        send(parent, :upgrade_requested)
+        assert :gen_tcp.recv(socket, 0, 2_000) == {:error, :closed}
+      end)
+
+    client =
+      APIClient.new(
+        client_id: "ding-ws-test",
+        client_secret: "secret",
+        req_options: [
+          plug: fn conn ->
+            Req.Test.json(conn, %{
+              "endpoint" => "ws://127.0.0.1:#{port}/connect",
+              "ticket" => "t-1"
+            })
+          end
+        ]
+      )
+
+    {:ok, pid} =
+      Client.start_link(
+        client: client,
+        dispatcher: Dispatcher.new(),
+        auto_reconnect: false,
+        upgrade_timeout_ms: 500,
+        ping_interval_ms: 60_000
+      )
+
+    try do
+      assert_receive :upgrade_requested, 1_000
+      assert %{status: :upgrading, upgrade_timer: timer} = :sys.get_state(pid)
+      assert is_reference(timer)
+
+      send(pid, {:timeout, make_ref(), :upgrade})
+      send(pid, {:timeout, make_ref(), :ping})
+      assert %{status: :upgrading, upgrade_timer: ^timer} = :sys.get_state(pid)
+
+      assert_receive {:EXIT, ^pid, {:shutdown, :upgrade_timeout}}, 2_000
+      Task.await(server)
+    after
+      Process.flag(:trap_exit, previous)
+    end
+  end
+
   # --- fake WebSocket server ------------------------------------------------
 
   defp run_ws_server(listener, parent) do

@@ -678,7 +678,7 @@ defmodule Ankole.AIGateway.ToolContractTest do
                )
     end
 
-    test "rejects invalid JSON when a schema declares structured output" do
+    test "hands non-JSON output to the program as an error object when a schema declares structured output" do
       assert {:ok, [descriptor]} =
                ToolContract.normalize([
                  %{
@@ -689,7 +689,7 @@ defmodule Ankole.AIGateway.ToolContractTest do
                  }
                ])
 
-      assert {:error, {:invalid_tool_output_json, "structured", _reason}} =
+      assert {:ok, %{"error" => "not-json", "code" => "non_json_output"}} =
                ToolContract.decode_output(descriptor, "not-json")
     end
 

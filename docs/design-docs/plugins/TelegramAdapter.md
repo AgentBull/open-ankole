@@ -58,6 +58,9 @@ control-plane restart rebuilds the owners from binding state.
 The adapter accepts private chats, groups, supergroups, and independent forum
 topics. The channel ID includes the Bot ID and chat ID. A forum topic also
 includes `message_thread_id`, so topics remain separate Agent sessions.
+Telegram can attach a topic-creation message to top-level posts in that topic.
+The adapter keeps those posts in the topic and ignores the placeholder when
+determining whether they reply to another message.
 
 A direct message is explicit input. In a group, these forms are explicit:
 
@@ -101,8 +104,9 @@ Principal and does not need a LocalPassword credential.
 
 SignalsGateway first commits the admitted message with a pending attachment
 projection. The adapter then calls `getFile`, downloads the bytes, writes them
-to the Agent's `user-files` lane, and updates the same entry. An unmatched
-sender cannot make OpenAnkole download a file.
+to the Agent's `user-files` lane, and updates the same entry. Media duration
+is recorded in milliseconds. An unmatched sender cannot make OpenAnkole
+download a file.
 
 The official cloud Bot API cannot download files larger than 20 MB. For such a
 file, the adapter keeps the provider file metadata and a clear
