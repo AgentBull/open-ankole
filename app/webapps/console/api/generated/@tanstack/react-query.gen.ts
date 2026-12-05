@@ -170,6 +170,7 @@ import {
   ankoleWebScheduleControllerShowCron,
   ankoleWebScheduleControllerUpdateCron,
   ankoleWebSignalBindingControllerAdapters,
+  ankoleWebSignalBindingControllerCheckConnection,
   ankoleWebSignalBindingControllerDelete,
   ankoleWebSignalBindingControllerIndex,
   ankoleWebSignalBindingControllerPutBinding,
@@ -634,6 +635,9 @@ import type {
   AnkoleWebSignalBindingControllerAdaptersData,
   AnkoleWebSignalBindingControllerAdaptersError,
   AnkoleWebSignalBindingControllerAdaptersResponse,
+  AnkoleWebSignalBindingControllerCheckConnectionData,
+  AnkoleWebSignalBindingControllerCheckConnectionError,
+  AnkoleWebSignalBindingControllerCheckConnectionResponse,
   AnkoleWebSignalBindingControllerDeleteData,
   AnkoleWebSignalBindingControllerDeleteError,
   AnkoleWebSignalBindingControllerDeleteResponse,
@@ -4033,6 +4037,33 @@ export const ankoleWebSignalBindingControllerPutBindingMutation = (
   > = {
     mutationFn: async fnOptions => {
       const { data } = await ankoleWebSignalBindingControllerPutBinding({
+        ...options,
+        ...fnOptions,
+        throwOnError: true
+      })
+      return data
+    }
+  }
+  return mutationOptions
+}
+
+/**
+ * Check a saved signal binding against its provider and live connection
+ */
+export const ankoleWebSignalBindingControllerCheckConnectionMutation = (
+  options?: Partial<Options<AnkoleWebSignalBindingControllerCheckConnectionData>>
+): UseMutationOptions<
+  AnkoleWebSignalBindingControllerCheckConnectionResponse,
+  AnkoleWebSignalBindingControllerCheckConnectionError,
+  Options<AnkoleWebSignalBindingControllerCheckConnectionData>
+> => {
+  const mutationOptions: UseMutationOptions<
+    AnkoleWebSignalBindingControllerCheckConnectionResponse,
+    AnkoleWebSignalBindingControllerCheckConnectionError,
+    Options<AnkoleWebSignalBindingControllerCheckConnectionData>
+  > = {
+    mutationFn: async fnOptions => {
+      const { data } = await ankoleWebSignalBindingControllerCheckConnection({
         ...options,
         ...fnOptions,
         throwOnError: true

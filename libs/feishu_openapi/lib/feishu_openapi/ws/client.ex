@@ -130,8 +130,8 @@ defmodule FeishuOpenAPI.WS.Client do
   def reconnect(server), do: GenServer.cast(server, :reconnect)
 
   @doc "Return the current WebSocket lifecycle status."
-  @spec status(GenServer.server()) :: atom()
-  def status(server), do: GenServer.call(server, :status)
+  @spec status(GenServer.server(), timeout()) :: :disconnected | :upgrading | :connected
+  def status(server, timeout \\ 5_000), do: GenServer.call(server, :status, timeout)
 
   @doc "Stop the server gracefully."
   def stop(server), do: GenServer.stop(server)
@@ -195,18 +195,21 @@ defmodule FeishuOpenAPI.WS.Client do
     end
   end
 
-  def handle_info(:ping, state) do
+  def handle_info({:timeout, ref, :ping}, %{ping_timer: ref} = state) do
+    state = %{state | ping_timer: nil}
     state = handle_send_result(send_ping(state), state, "ping")
 
     {:noreply, schedule_ping(state)}
   end
 
-  def handle_info(:reconnect, state) do
+  def handle_info({:timeout, ref, :reconnect}, %{reconnect_timer: ref} = state) do
     Logger.info("feishu_openapi ws reconnecting app_id=#{state.client.app_id}")
-    state = clear_reconnect_timer(state)
     send(self(), :connect)
-    {:noreply, state}
+    {:noreply, %{state | reconnect_timer: nil}}
   end
+
+  def handle_info({:timeout, _ref, timer}, state) when timer in [:ping, :reconnect],
+    do: {:noreply, state}
 
   # Reconnect logic asked to give up (e.g. attempts exhausted); turn that into a
   # GenServer stop on the main loop.
@@ -310,7 +313,6 @@ defmodule FeishuOpenAPI.WS.Client do
          | conn: conn,
            request_ref: ref,
            service_id: Protocol.service_id_from_url(endpoint),
-           reconnect_attempt: 0,
            reconnect_timer: nil,
            status: :upgrading
        }}
@@ -426,7 +428,13 @@ defmodule FeishuOpenAPI.WS.Client do
            upgrade_headers
          ) do
       {:ok, conn, websocket} ->
-        state = %{state | conn: conn, websocket: websocket, status: :connected}
+        state = %{
+          state
+          | conn: conn,
+            websocket: websocket,
+            status: :connected,
+            reconnect_attempt: 0
+        }
 
         Logger.info(
           "feishu_openapi ws connected app_id=#{state.client.app_id} service_id=#{state.service_id} ping_interval_s=#{state.ping_interval_s}"
@@ -761,7 +769,7 @@ defmodule FeishuOpenAPI.WS.Client do
   defp schedule_ping(%{websocket: websocket, ping_interval_s: ping_interval_s} = state)
        when not is_nil(websocket) and is_integer(ping_interval_s) and ping_interval_s > 0 do
     if state.ping_timer, do: Process.cancel_timer(state.ping_timer)
-    ref = Process.send_after(self(), :ping, :timer.seconds(state.ping_interval_s))
+    ref = :erlang.start_timer(:timer.seconds(state.ping_interval_s), self(), :ping)
     %{state | ping_timer: ref}
   end
 
@@ -796,7 +804,7 @@ defmodule FeishuOpenAPI.WS.Client do
           "feishu_openapi ws reconnect scheduled app_id=#{state.client.app_id} reason=#{inspect(reason)} delay_ms=#{delay} reconnect_attempt=#{state.reconnect_attempt + 1}"
         )
 
-        ref = Process.send_after(self(), :reconnect, delay)
+        ref = :erlang.start_timer(delay, self(), :reconnect)
 
         {:schedule,
          %{state | reconnect_attempt: state.reconnect_attempt + 1, reconnect_timer: ref}}

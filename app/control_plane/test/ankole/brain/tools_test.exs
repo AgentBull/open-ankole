@@ -696,7 +696,8 @@ defmodule Ankole.Brain.ToolsTest do
     end
   end
 
-  test "the context pack carries what a participant holds in this channel", context do
+  test "a participant card carries current channel facts and omits those past their validity",
+       context do
     %{principal: speaker} = human_fixture()
     speaker_slug = "people/" <> speaker.uid
     channel = insert_channel!(:im_dm, nil)
@@ -716,6 +717,25 @@ defmodule Ankole.Brain.ToolsTest do
           notability: "high",
           confidence: 0.9,
           valid_from: DateTime.utc_now(:microsecond),
+          provenance: "test"
+        },
+        context.agent.uid
+      )
+
+    yesterday = DateTime.add(DateTime.utc_now(:microsecond), -1, :day)
+
+    {:ok, %{claim: %{expired_at: nil}}} =
+      Claims.write_fact(
+        %{
+          signal_gateway_channel_id: channel.id,
+          claim: "Accepts a temporary discount until the end of the trial",
+          kind: "fact",
+          holder: speaker_slug,
+          audience_scope: "world",
+          notability: "high",
+          confidence: 0.9,
+          valid_from: DateTime.add(yesterday, -1, :day),
+          valid_until: yesterday,
           provenance: "test"
         },
         context.agent.uid

@@ -6,6 +6,7 @@ defmodule Ankole.Plugins.LarkAdapter do
   @behaviour Ankole.Plugins.Plugin
 
   alias Ankole.Plugins.LarkAdapter.Config
+  alias Ankole.Plugins.LarkAdapter.ConnectionCheck
   alias Ankole.Plugins.LarkAdapter.ConnectionReconciler
   alias Ankole.Plugins.LarkAdapter.ConnectionSupervisor
   alias Ankole.Plugins.LarkAdapter.IdentityProvider
@@ -52,6 +53,7 @@ defmodule Ankole.Plugins.LarkAdapter do
         display_name: adapter_display_name(),
         config_key_pattern: "signals_gateway.lark.binding_configs.<id>",
         config_module: Config,
+        connection_check_module: ConnectionCheck,
         worker_env_module: RuntimeEnv,
         fields: chat_fields(),
         supported_group_message_modes: ["addressed_only", "observe_all", "may_intervene"],
@@ -150,7 +152,8 @@ defmodule Ankole.Plugins.LarkAdapter do
         "identityProvider",
         %{"default" => "Identity provider", "zh-Hans-CN" => "身份源提供商"},
         %{
-          "default" => "Identity provider whose users the senders of this binding resolve to. A single provider is adopted by default; choose one when several exist.",
+          "default" =>
+            "Identity provider whose users the senders of this binding resolve to. A single provider is adopted by default; choose one when several exist.",
           "zh-Hans-CN" => "此绑定的发信人解析到哪个身份源的用户。只有一个身份源时默认采用；有多个时必须选择。"
         },
         :identity_provider,

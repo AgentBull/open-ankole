@@ -112,6 +112,46 @@ defmodule Ankole.Brain.ClaimsTest do
       assert duplicate.id == second.id
     end
 
+    test "remembers a current assertion after the matching fact's validity ends", %{human: human} do
+      vector = Pgvector.new([1.0 | List.duplicate(0.0, 4095)])
+      embedding = {vector, "model-a"}
+      yesterday = DateTime.add(DateTime.utc_now(:microsecond), -1, :day)
+
+      assert {:ok, %{claim: old, status: :inserted}} =
+               Claims.write_fact(
+                 fact_attrs(%{valid_from: yesterday, valid_until: yesterday}),
+                 human.uid,
+                 embedding: embedding
+               )
+
+      assert {:ok, %{claim: current, status: :inserted}} =
+               Claims.write_fact(fact_attrs(), human.uid, embedding: embedding)
+
+      refute current.id == old.id
+      assert %{valid_until: ^yesterday, superseded_by: nil} = Repo.get!(Claim, old.id)
+    end
+
+    test "late embeddings for historical facts leave the current assertion intact", %{
+      human: human
+    } do
+      vector = Pgvector.new([1.0 | List.duplicate(0.0, 4095)])
+      yesterday = DateTime.add(DateTime.utc_now(:microsecond), -1, :day)
+
+      assert {:ok, %{claim: current}} =
+               Claims.write_fact(fact_attrs(), human.uid, embedding: {vector, "model-a"})
+
+      assert {:ok, %{claim: old}} =
+               Claims.write_fact(
+                 fact_attrs(%{valid_from: yesterday, valid_until: yesterday}),
+                 human.uid,
+                 embed: false
+               )
+
+      assert {:ok, :embedded} = Claims.attach_embedding(old, vector, "model-a")
+      assert %{superseded_by: nil} = Repo.get!(Claim, current.id)
+      assert %{valid_until: ^yesterday, superseded_by: nil} = Repo.get!(Claim, old.id)
+    end
+
     test "persists integer confidence endpoints as floats", %{human: human} do
       for confidence <- [0, 1] do
         assert {:ok, %{claim: claim, status: :inserted}} =

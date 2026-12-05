@@ -8,8 +8,11 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
   alias Ankole.Logging
   alias Ankole.Plugins.LarkAdapter.Config
   alias Ankole.Plugins.LarkAdapter.Dispatcher
+  alias Ankole.SignalsGateway.AdapterContext
+  alias FeishuOpenAPI.WS.Client, as: WSClient
 
   @registry Ankole.Plugins.LarkAdapter.ConnectionRegistry
+  @status_timeout_ms 500
 
   # Runtime state for one provider app long-connection owner.
   defstruct [
@@ -18,6 +21,7 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
     :consumer_fingerprint,
     :consumer_count,
     :consumer_kinds,
+    :chat_binding_key,
     :client,
     :dispatcher,
     :ws_pid
@@ -30,9 +34,8 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
   def start_link(opts) do
     config = Keyword.fetch!(opts, :config)
     registry = Keyword.get(opts, :registry, @registry)
-    key = Config.connection_key(config)
 
-    GenServer.start_link(__MODULE__, opts, name: {:via, Registry, {registry, key}})
+    GenServer.start_link(__MODULE__, opts, name: server(config, registry))
   end
 
   @doc """
@@ -62,6 +65,24 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
   """
   @spec status(GenServer.server()) :: map()
   def status(server), do: GenServer.call(server, :status)
+
+  @doc """
+  Reads the socket status for the chat consumer using the saved credentials.
+  The same app can have a directory connection even when chat is unavailable.
+  """
+  @spec chat_connection_status(map(), {String.t(), String.t()}) ::
+          :connected | :upgrading | :disconnected | :unavailable
+  def chat_connection_status(config, binding_key) do
+    message = {:chat_socket, binding_key, Config.secret_fingerprint(config)}
+
+    case GenServer.call(server(config, @registry), message, @status_timeout_ms) do
+      pid when is_pid(pid) -> WSClient.status(pid, @status_timeout_ms)
+      nil -> :disconnected
+    end
+  catch
+    :exit, {:timeout, _call} -> :unavailable
+    :exit, _reason -> :disconnected
+  end
 
   @spec format_status(term()) :: term()
   @impl true
@@ -99,6 +120,7 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
       consumer_fingerprint: consumer_fingerprint(consumers),
       consumer_count: length(consumers),
       consumer_kinds: consumer_kinds(consumers),
+      chat_binding_key: Enum.find_value(consumers, &chat_binding_key/1),
       client: client,
       dispatcher: dispatcher
     }
@@ -139,6 +161,13 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
      }, state}
   end
 
+  def handle_call({:chat_socket, binding_key, fingerprint}, _from, state) do
+    matches_chat? =
+      binding_key == state.chat_binding_key and fingerprint == state.secret_fingerprint
+
+    {:reply, if(matches_chat?, do: state.ws_pid), state}
+  end
+
   @impl true
   def handle_info({:EXIT, pid, reason}, %{ws_pid: pid} = state) do
     Logging.error(
@@ -177,6 +206,13 @@ defmodule Ankole.Plugins.LarkAdapter.ConnectionOwner do
     |> Enum.map(&Map.get(&1, :kind))
     |> Enum.sort()
   end
+
+  defp chat_binding_key(%{kind: :chat, context: %AdapterContext{} = context}),
+    do: {context.agent_uid, context.binding_name}
+
+  defp chat_binding_key(_consumer), do: nil
+
+  defp server(config, registry), do: {:via, Registry, {registry, Config.connection_key(config)}}
 
   defp short_fingerprint(value) when is_binary(value) and byte_size(value) >= 8,
     do: String.slice(value, 0, 8)

@@ -811,6 +811,12 @@ executes the search in AIGateway. Client mode returns the search call to the
 caller. Both modes preserve one public response lifecycle across later provider
 rounds.
 
+When the model requests an unknown path in server mode, AIGateway loads no
+tools for that search call. The public search output has an empty tool list.
+When AIGateway continues the same Response, it returns this error to the model
+so it can correct the path or answer with the tools it already has. A pending
+client-owned call returns control to the caller with the public search output.
+
 A settled Tool Search call and output remain provider history when a later
 request no longer declares Tool Search. Every client-loaded contract in the
 effective input stays callable across later user turns. Removing a contract

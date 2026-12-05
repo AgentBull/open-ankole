@@ -868,6 +868,8 @@ defmodule AnkoleWeb.SignalBindingControllerTest do
     adapter = Enum.find(adapters, &(&1["adapter_id"] == "lark"))
     assert adapter["adapter_id"] == "lark"
     assert adapter["adapter_category"] == "enterprise_im"
+    assert adapter["supports_connection_check"]
+    refute Enum.find(adapters, &(&1["adapter_id"] == "slack"))["supports_connection_check"]
 
     assert adapter["group_message_mode_field"]["path"] == "group_message_mode"
     assert adapter["group_message_mode_field"]["advanced"] == false

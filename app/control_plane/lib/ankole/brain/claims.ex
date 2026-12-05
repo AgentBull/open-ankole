@@ -79,6 +79,12 @@ defmodule Ankole.Brain.Claims do
     |> exclude_internal_provenance()
   end
 
+  @doc "Keeps claims without an end date or whose validity has not ended."
+  @spec filter_by_valid_until(Ecto.Queryable.t(), DateTime.t()) :: Ecto.Query.t()
+  def filter_by_valid_until(query, now) do
+    where(query, [claim], is_nil(claim.valid_until) or claim.valid_until >= ^now)
+  end
+
   @doc "Closed kind whitelist for facts."
   @spec fact_kinds() :: [String.t()]
   def fact_kinds, do: @fact_kinds
@@ -147,7 +153,10 @@ defmodule Ankole.Brain.Claims do
       dedup? = Keyword.get(opts, :dedup, true)
 
       repo.transact(fn repo ->
-        case find_dedup_action(repo, attrs, if(dedup?, do: {embedding, signature})) do
+        now = DateTime.utc_now(:microsecond)
+        prepared_embedding = if dedup?, do: {embedding, signature}
+
+        case find_dedup_action(repo, attrs, prepared_embedding, now) do
           {:duplicate, existing} ->
             {:ok, %{claim: existing, status: :duplicate}}
 
@@ -510,35 +519,39 @@ defmodule Ankole.Brain.Claims do
     end
   end
 
-  defp find_dedup_action(_repo, _attrs, nil), do: :insert
-  defp find_dedup_action(_repo, _attrs, {nil, _signature}), do: :insert
-  defp find_dedup_action(_repo, _attrs, {_embedding, nil}), do: :insert
+  defp find_dedup_action(_repo, _attrs, nil, _now), do: :insert
+  defp find_dedup_action(_repo, _attrs, {nil, _signature}, _now), do: :insert
+  defp find_dedup_action(_repo, _attrs, {_embedding, nil}, _now), do: :insert
 
-  defp find_dedup_action(repo, attrs, {embedding, signature}) do
-    candidates =
-      Claim
-      |> current_external_facts()
-      |> where([claim], claim.holder == ^attrs[:holder])
-      |> where([claim], claim.audience_scope == ^attrs[:audience_scope])
-      |> where([claim], not is_nil(claim.embedding))
-      |> where([claim], claim.embedding_signature == ^signature)
-      |> parent_filter(attrs)
-      |> order_by([claim], fragment("? <=> ?", claim.embedding, ^embedding))
-      |> limit(@dedup_candidate_limit)
-      |> select([claim], {claim, fragment("1 - (? <=> ?)", claim.embedding, ^embedding)})
-      |> repo.all()
+  defp find_dedup_action(repo, attrs, {embedding, signature}, now) do
+    valid_until = attrs[:valid_until]
 
-    case candidates do
-      [{top, similarity} | _rest] when similarity >= @dedup_threshold ->
-        cond do
-          normalized_text(top.claim) == normalized_text(attrs[:claim]) -> {:duplicate, top}
-          top.kind == attrs[:kind] -> {:supersede, top}
-          true -> {:duplicate, top}
-        end
-
-      _no_hit ->
-        :insert
+    with true <- is_nil(valid_until) or DateTime.compare(valid_until, now) != :lt,
+         [{top, similarity} | _rest] when similarity >= @dedup_threshold <-
+           dedup_candidates(repo, attrs, embedding, signature, now) do
+      cond do
+        normalized_text(top.claim) == normalized_text(attrs[:claim]) -> {:duplicate, top}
+        top.kind == attrs[:kind] -> {:supersede, top}
+        true -> {:duplicate, top}
+      end
+    else
+      _no_match -> :insert
     end
+  end
+
+  defp dedup_candidates(repo, attrs, embedding, signature, now) do
+    Claim
+    |> current_external_facts()
+    |> filter_by_valid_until(now)
+    |> where([claim], claim.holder == ^attrs[:holder])
+    |> where([claim], claim.audience_scope == ^attrs[:audience_scope])
+    |> where([claim], not is_nil(claim.embedding))
+    |> where([claim], claim.embedding_signature == ^signature)
+    |> parent_filter(attrs)
+    |> order_by([claim], fragment("? <=> ?", claim.embedding, ^embedding))
+    |> limit(@dedup_candidate_limit)
+    |> select([claim], {claim, fragment("1 - (? <=> ?)", claim.embedding, ^embedding)})
+    |> repo.all()
   end
 
   defp attach_current_embedding(
@@ -563,10 +576,11 @@ defmodule Ankole.Brain.Claims do
       claim: claim.claim,
       kind: claim.kind,
       holder: claim.holder,
-      audience_scope: claim.audience_scope
+      audience_scope: claim.audience_scope,
+      valid_until: claim.valid_until
     }
 
-    case find_dedup_action(repo, attrs, {embedding, signature}) do
+    case find_dedup_action(repo, attrs, {embedding, signature}, now) do
       :insert ->
         put_embedding(repo, claim, embedding, signature, now, :embedded)
 

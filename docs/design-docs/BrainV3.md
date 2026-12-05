@@ -135,8 +135,12 @@ database check:
   feeds calibration.
 
 Fact writes run semantic dedup inside the same parent, holder, and audience
-scope: the top cosine neighbor at or above 0.95 merges as a duplicate or
-supersedes when the text changed. Takes never enter dedup.
+scope. The top cosine neighbor at or above 0.95 merges as a duplicate or
+supersedes when the text changed. When a fact has passed its `valid_until`,
+Brain keeps it in history and accepts a fresh assertion of the same fact. If
+an embedding arrives after that date, Brain adds it to the historical record.
+For two current facts with different text, the newer fact can supersede the
+earlier one even if its embedding arrives later. Takes never enter dedup.
 
 Internal terminal claims (extraction watermarks) use the provenance prefix
 `ankole-brain-internal:`; every recall, BM25, and vector path excludes them.
@@ -185,6 +189,8 @@ contributions. The fused score then multiplies through the ranking factors:
 
 `context_pack` assembles the ambient injection for a turn: cards for the
 resolved entities and channel, current facts first, under a fixed budget.
+An entity card excludes facts whose `valid_until` has passed before ranking
+its candidates. The stored fact remains available in its history.
 
 ## Tools
 

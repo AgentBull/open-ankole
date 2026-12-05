@@ -1152,7 +1152,7 @@ defmodule Ankole.AIGateway.ProgramCallsTest do
                "provider_history_item_limit_exceeded"
     end
 
-    test "a later invalid search path cannot partially commit an earlier search" do
+    test "an unknown search path loads no tools for its call and lets the model continue" do
       first =
         function_tool("first_tool", ["direct"], %{
           "defer_loading" => true
@@ -1168,20 +1168,39 @@ defmodule Ankole.AIGateway.ProgramCallsTest do
 
       output = [
         search_call("search_valid", "first_tool"),
-        search_call("search_invalid", "missing_tool")
+        Map.put(
+          search_call("search_invalid", "missing_tool"),
+          "arguments",
+          Ankole.JSON.encode!(%{"paths" => ["second_tool", "missing_tool"]})
+        )
       ]
 
-      assert {:finalize, public, [], failed} =
+      assert {:round, continuation, [found, rejected], next_loop} =
                StreamLoop.intercept_terminal(
                  loop,
                  "response.completed",
                  terminal_response(output)
                )
 
-      assert Enum.map(public, & &1["type"]) == ["tool_search_call", "tool_search_call"]
-      assert Enum.all?(public, &is_nil(&1["call_id"]))
-      assert failed.plan.loaded_identities == MapSet.new()
-      assert StreamLoop.incomplete_reason(failed) == "unknown_tool_search_path"
+      assert next_loop.plan.loaded_identities == MapSet.new([{nil, "first_tool"}])
+      assert is_nil(StreamLoop.incomplete_reason(next_loop))
+      assert [%{"name" => "functions", "tools" => [%{"name" => "first_tool"}]}] = found["tools"]
+      assert %{"type" => "tool_search_output", "tools" => []} = rejected
+
+      assert %{"type" => "function_call_output", "output" => error} =
+               Enum.find(
+                 continuation["input"],
+                 &(&1["call_id"] == "search_invalid" and
+                     &1["type"] == "function_call_output")
+               )
+
+      assert %{"error" => message} = Ankole.JSON.decode!(error)
+      assert message =~ "missing_tool"
+      assert message =~ "root tool name"
+
+      history = StreamLoop.rewrite_public_items(loop, output) ++ [found, rejected]
+      {_provider_request, replayed} = plan!(request(tools, history))
+      assert replayed.loaded_identities == MapSet.new([{nil, "first_tool"}])
     end
 
     test "legacy query arguments are replay-only and rejected for new server calls" do

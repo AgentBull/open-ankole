@@ -15,6 +15,7 @@ defmodule Ankole.Brain.ContextPack do
   import Ecto.Query, warn: false
 
   alias Ankole.Brain.Access
+  alias Ankole.Brain.Claims
   alias Ankole.Brain.Config
   alias Ankole.Brain.ContextPackStats
   alias Ankole.Brain.Links
@@ -113,6 +114,7 @@ defmodule Ankole.Brain.ContextPack do
             object.slug
             |> entity_claims(channel_id)
             |> where([claim], claim.claim_type == "fact" and is_nil(claim.expired_at))
+            |> Claims.filter_by_valid_until(now)
             |> Access.filter_claims(access)
             |> LazySkillVisibility.filter_claims(visibility)
             |> order_by([claim], desc: claim.valid_from)

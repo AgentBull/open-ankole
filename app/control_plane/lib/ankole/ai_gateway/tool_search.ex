@@ -230,10 +230,24 @@ defmodule Ankole.AIGateway.ToolSearch do
   """
   @spec downstream_search_output(map(), [map()]) :: map()
   def downstream_search_output(%{} = call_item, loaded_tools) do
+    downstream_search_result(call_item, render_search_result_text(loaded_tools))
+  end
+
+  @doc false
+  @spec downstream_unknown_path_output(map(), String.t()) :: map()
+  def downstream_unknown_path_output(call_item, path) do
+    message =
+      "Unknown tool_search path #{inspect(path)}. No tools were loaded by this call. " <>
+        "Retry with a namespace or a root tool name from the tool descriptions."
+
+    downstream_search_result(call_item, Ankole.JSON.encode!(%{"error" => message}))
+  end
+
+  defp downstream_search_result(call_item, output) do
     %{
       "type" => "function_call_output",
       "call_id" => Map.get(call_item, "call_id"),
-      "output" => render_search_result_text(loaded_tools)
+      "output" => output
     }
   end
 
@@ -794,7 +808,7 @@ defmodule Ankole.AIGateway.ToolSearch do
   defp validate_loaded_history(spec_groups, known, reserved_names) do
     Enum.reduce_while(spec_groups, {:ok, []}, fn specs, {:ok, loaded} ->
       case ToolContract.validate_loaded(specs,
-             known: known ++ loaded,
+             known: merge_contracts(known, loaded),
              reserved_names: reserved_names
            ) do
         {:ok, batch} -> {:cont, {:ok, merge_contracts(loaded, batch)}}

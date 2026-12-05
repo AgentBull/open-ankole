@@ -120,6 +120,12 @@ defmodule Ankole.SignalsGateway do
   defdelegate get_binding_configuration(agent_uid, binding_name), to: Bindings
 
   @doc """
+  Checks the provider and live connection of a saved binding through its adapter.
+  """
+  @spec check_connection(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  defdelegate check_connection(agent_uid, binding_name), to: Bindings
+
+  @doc """
   Loads an enabled binding by route key.
   """
   @spec get_binding(String.t(), String.t()) :: {:ok, Binding.t()} | {:error, term()}

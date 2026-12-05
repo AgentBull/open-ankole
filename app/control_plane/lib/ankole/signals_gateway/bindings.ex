@@ -128,10 +128,7 @@ defmodule Ankole.SignalsGateway.Bindings do
           | {:error, term()}
   def get_binding_configuration(agent_uid, binding_name)
       when is_binary(agent_uid) and is_binary(binding_name) do
-    with {:ok, %{principal: principal}} <- Principals.get_agent(agent_uid),
-         %Binding{} = binding <-
-           Repo.get_by(Binding, agent_uid: principal.uid, name: binding_name),
-         {:ok, definition} <- Adapters.fetch(binding.adapter),
+    with {:ok, binding, definition} <- console_binding(agent_uid, binding_name),
          {:ok, config} <- stored_binding_config(binding) do
       {config, stored_secret_paths} = ConfigSecrets.redact(definition.fields, config)
 
@@ -141,15 +138,36 @@ defmodule Ankole.SignalsGateway.Bindings do
          config: config,
          stored_secret_paths: stored_secret_paths
        }}
+    end
+  end
+
+  def get_binding_configuration(_agent_uid, _binding_name),
+    do: {:error, :binding_not_found}
+
+  @spec check_connection(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def check_connection(agent_uid, binding_name) do
+    with {:ok, binding, definition} <- console_binding(agent_uid, binding_name),
+         module when not is_nil(module) <- definition.connection_check_module,
+         {:ok, config} <- stored_binding_config(binding) do
+      module.check_connection(binding, config)
+    else
+      nil -> {:error, :connection_check_unsupported}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp console_binding(agent_uid, binding_name) do
+    with {:ok, %{principal: principal}} <- Principals.get_agent(agent_uid),
+         %Binding{} = binding <-
+           Repo.get_by(Binding, agent_uid: principal.uid, name: binding_name),
+         {:ok, definition} <- Adapters.fetch(binding.adapter) do
+      {:ok, binding, definition}
     else
       nil -> {:error, :binding_not_found}
       {:error, :not_found} -> {:error, :agent_not_found}
       {:error, _reason} = error -> error
     end
   end
-
-  def get_binding_configuration(_agent_uid, _binding_name),
-    do: {:error, :binding_not_found}
 
   @spec get_binding(String.t(), String.t()) :: {:ok, Binding.t()} | {:error, term()}
   def get_binding(agent_uid, binding_name) do
@@ -239,6 +257,7 @@ defmodule Ankole.SignalsGateway.Bindings do
          adapter_category: definition.adapter_category,
          plugin_id: definition.plugin_id,
          display_name: definition.display_name,
+         supports_connection_check: not is_nil(definition.connection_check_module),
          fields: fields,
          group_message_mode_field:
            GroupMessageModes.field(definition.supported_group_message_modes),

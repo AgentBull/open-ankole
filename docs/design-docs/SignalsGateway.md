@@ -109,6 +109,31 @@ The default policy is `record_only`.
 
 A CEL expression can filter input. An empty expression accepts all input.
 
+### Check a saved connection
+
+An operator with permission to update a routing rule can select **Check
+connection** in its Console editor. The Console sends
+`POST /api/v1/agents/:agent_uid/signal-bindings/:binding_name/check-connection`.
+SignalsGateway loads the saved configuration and invokes the adapter's
+`connection_check_module`. The adapter catalog tells the Console which
+adapters provide a check.
+
+The Feishu and Lark adapter uses the saved credentials to read the bot identity,
+activation state, and chat scopes for the saved group message mode. It reports a
+connected socket only when the owner has the rule's chat consumer and current
+credentials. An app's directory socket can be online while its chat rule is
+disconnected. If the provider cannot list granted scopes, the check reports
+that it could not inspect them. Secrets and raw provider errors stay in the
+control plane.
+
+The check leaves routing configuration and connection lifecycle to their
+regular owners. Operators confirm event delivery and reply setup by mentioning
+the bot in a test group and receiving a reply.
+
+After a Feishu or Lark socket closes, the client retains its retry count until
+the next successful WebSocket handshake. It only acts on timer messages for
+the currently armed reconnect or heartbeat timer.
+
 ## What an Adapter Must Provide
 
 Plugins declare adapters under `signals_gateway.adapter`. The Plugin registry

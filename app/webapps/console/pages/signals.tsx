@@ -70,6 +70,7 @@ import {
 } from '../state/signal-binding-editor-model'
 import { effectiveResourceSearchQuery, matchesResourceSearch } from '../state/resource-search'
 import { useEditorDraft } from '../use-editor-draft'
+import { SignalConnectionCheck } from './signal-connection-check'
 
 export function SignalsListPage() {
   const { t } = useTranslation()
@@ -581,6 +582,13 @@ export function SignalBindingEditorPage() {
               preservedSecretPaths={bindingDetail.data?.stored_secret_paths}
               preservedSecretPlaceholder={t('common.secret_saved_placeholder')}
             />
+            {currentBinding && activeAdapter.supports_connection_check ? (
+              <SignalConnectionCheck
+                key={JSON.stringify([currentBinding.agent_uid, currentBinding.name])}
+                agentUID={currentBinding.agent_uid}
+                bindingName={currentBinding.name}
+              />
+            ) : null}
           </FormSection>
         </>
       ) : null}

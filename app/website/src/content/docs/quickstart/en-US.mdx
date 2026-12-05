@@ -50,8 +50,8 @@ export const deploymentTabs = [
             {
               language: 'bash',
               code: [
-                'git clone https://github.com/AgentBull/ankole.git',
-                'cd ankole/tools/deploy/docker-compose',
+                'git clone https://github.com/AgentBull/open-ankole.git',
+                'cd open-ankole/tools/deploy/docker-compose',
                 'cp .env.example .env',
                 'chmod 600 .env'
               ].join('\n')
@@ -194,7 +194,7 @@ export const deploymentTabs = [
           links: [
             {
               label: 'Full Compose operations guide',
-              href: 'https://github.com/AgentBull/ankole/blob/main/tools/deploy/docker-compose/README.md'
+              href: 'https://github.com/AgentBull/open-ankole/blob/main/tools/deploy/docker-compose/README.md'
             }
           ]
         }
@@ -222,8 +222,8 @@ export const deploymentTabs = [
             {
               language: 'bash',
               code: [
-                'git clone https://github.com/AgentBull/ankole.git',
-                'cd ankole',
+                'git clone https://github.com/AgentBull/open-ankole.git',
+                'cd open-ankole',
                 'kubectl create namespace ankole'
               ].join('\n')
             }
@@ -394,7 +394,7 @@ export const deploymentTabs = [
           links: [
             {
               label: 'Full Helm deployment guide',
-              href: 'https://github.com/AgentBull/ankole/blob/main/tools/deploy/helm/ankole-agent/README.md'
+              href: 'https://github.com/AgentBull/open-ankole/blob/main/tools/deploy/helm/ankole-agent/README.md'
             }
           ]
         }
@@ -420,8 +420,8 @@ export const deploymentTabs = [
             {
               language: 'bash',
               code: [
-                'git clone https://github.com/AgentBull/ankole.git',
-                'cd ankole',
+                'git clone https://github.com/AgentBull/open-ankole.git',
+                'cd open-ankole',
                 'git status --short'
               ].join('\n')
             }

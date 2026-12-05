@@ -1464,6 +1464,7 @@ export type SignalAdapterItem = {
   fields: Array<SignalAdapterField>
   group_message_mode_field: SignalAdapterField
   plugin_id?: string | null
+  supports_connection_check?: boolean
   unmatched_sender_policy_field: SignalAdapterField
 }
 
@@ -2188,6 +2189,35 @@ export type DirectoryApproveRequest = {
   confirm_removals: boolean
   reason: string
   snapshot_fingerprint: string
+}
+
+/**
+ * SignalConnectionCheckResponse
+ */
+export type SignalConnectionCheckResponse = {
+  bot_name: string | null
+  bot_open_id: string | null
+  bot_status:
+    | 'active'
+    | 'not_installed'
+    | 'disabled'
+    | 'not_enabled'
+    | 'upgrade_pending'
+    | 'license_expired'
+    | 'plan_unavailable'
+    | 'credentials_rejected'
+    | 'unavailable'
+  connection_status:
+    | 'connected'
+    | 'upgrading'
+    | 'disconnected'
+    | 'binding_disabled'
+    | 'binding_unavailable'
+    | 'unavailable'
+  /**
+   * Ungranted permissions for this binding. Null means they could not be checked.
+   */
+  missing_scopes: Array<string> | null
 }
 
 /**
@@ -7129,6 +7159,52 @@ export type AnkoleWebSignalBindingControllerPutBindingResponses = {
 
 export type AnkoleWebSignalBindingControllerPutBindingResponse =
   AnkoleWebSignalBindingControllerPutBindingResponses[keyof AnkoleWebSignalBindingControllerPutBindingResponses]
+
+export type AnkoleWebSignalBindingControllerCheckConnectionData = {
+  body?: never
+  path: {
+    agent_uid: string
+    binding_name: string
+  }
+  query?: never
+  url: '/api/v1/agents/{agent_uid}/signal-bindings/{binding_name}/check-connection'
+}
+
+export type AnkoleWebSignalBindingControllerCheckConnectionErrors = {
+  /**
+   * Unauthorized
+   */
+  401: ConsoleApiErrorEnvelope
+  /**
+   * Forbidden
+   */
+  403: ConsoleApiErrorEnvelope
+  /**
+   * Not found
+   */
+  404: ConsoleApiErrorEnvelope
+  /**
+   * Check unavailable for this binding
+   */
+  422: ConsoleApiErrorEnvelope
+  /**
+   * Adapter registry unavailable
+   */
+  503: ConsoleApiErrorEnvelope
+}
+
+export type AnkoleWebSignalBindingControllerCheckConnectionError =
+  AnkoleWebSignalBindingControllerCheckConnectionErrors[keyof AnkoleWebSignalBindingControllerCheckConnectionErrors]
+
+export type AnkoleWebSignalBindingControllerCheckConnectionResponses = {
+  /**
+   * Connection check
+   */
+  200: SignalConnectionCheckResponse
+}
+
+export type AnkoleWebSignalBindingControllerCheckConnectionResponse =
+  AnkoleWebSignalBindingControllerCheckConnectionResponses[keyof AnkoleWebSignalBindingControllerCheckConnectionResponses]
 
 export type AnkoleWebScheduleControllerRemoveCronData = {
   body?: never
