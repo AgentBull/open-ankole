@@ -141,22 +141,70 @@ defmodule Ankole.AIGateway.CodexVisionTest do
   end
 
   test "logs unexpected fallback crashes before safely removing images" do
-    log =
-      capture_log([level: :error, metadata: [:event, :model_selector, :reason]], fn ->
-        assert {:ok, adapted} =
-                 CodexVision.adapt(
-                   "agent-1",
-                   request_with_images(["text"], fallback_binding()),
-                   request_fallback: fn _subject_uid, _request ->
-                     raise "vision adapter exploded"
-                   end
-                 )
+    secret = "private-vision-token-/srv/private/image"
 
-        assert image_parts(adapted["input"]) == []
-      end)
+    log =
+      capture_log(
+        [level: :error, metadata: [:event, :model_selector, :failure, :stacktrace]],
+        fn ->
+          assert {:ok, adapted} =
+                   CodexVision.adapt(
+                     "agent-1",
+                     request_with_images(["text"], fallback_binding()),
+                     request_fallback: fn _subject_uid, _request ->
+                       raise secret
+                     end
+                   )
+
+          assert image_parts(adapted["input"]) == []
+        end
+      )
 
     assert log =~ "Codex vision fallback crashed"
-    assert log =~ "vision adapter exploded"
+    assert log =~ "ai_gateway.codex_vision.fallback_crashed"
+    assert log =~ "RuntimeError"
+    assert log =~ "codex_vision_test.exs"
+    refute log =~ secret
+  end
+
+  test "releases concurrency lease when holder process is killed" do
+    alias Ankole.AIGateway.CodexVision.Cache
+
+    Cache.reset_for_test()
+    on_exit(&Cache.reset_for_test/0)
+
+    parent = self()
+
+    holders =
+      for idx <- 1..16 do
+        spawn(fn ->
+          Cache.with_concurrency_limit(fn ->
+            send(parent, {:acquired, idx, self()})
+
+            receive do
+              :release -> {:ok, :done}
+            end
+          end)
+        end)
+      end
+
+    acquired =
+      for _ <- 1..16 do
+        assert_receive {:acquired, _idx, pid}, 1_000
+        pid
+      end
+
+    assert :error = Cache.with_concurrency_limit(fn -> {:ok, :unexpected} end)
+
+    [victim | rest] = acquired
+    monitor = Process.monitor(victim)
+    Process.exit(victim, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^victim, :killed}, 1_000
+
+    assert {:ok, :recovered} = Cache.with_concurrency_limit(fn -> {:ok, :recovered} end)
+
+    Enum.each(rest, &send(&1, :release))
+    Enum.each(holders, &Process.exit(&1, :kill))
   end
 
   defp request_with_images(input_modalities, fallback) do
@@ -204,4 +252,128 @@ defmodule Ankole.AIGateway.CodexVisionTest do
     do: Enum.flat_map(value, &collect(&1, predicate))
 
   defp collect(_value, _predicate), do: []
+end
+
+defmodule Ankole.AIGateway.CodexVisionFilesTest do
+  use Ankole.AIGatewayCase
+
+  alias Ankole.AIGateway.Artifacts
+  alias Ankole.AIGateway.CodexVision
+  alias Ankole.AIGateway.CodexVision.Cache
+  alias Ankole.Repo
+
+  @png_base64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  @second_png_base64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+  setup do
+    Cache.reset_for_test()
+    on_exit(&Cache.reset_for_test/0)
+    :ok
+  end
+
+  test "enforces principal ownership and expiry for file_ids before using content-addressed cache hits" do
+    %{principal: owner} = agent_fixture()
+    %{principal: other_agent} = agent_fixture()
+
+    owner_file = upload_png!(owner.uid, @png_base64, "shared.png")
+    other_file = upload_png!(other_agent.uid, @png_base64, "shared-copy.png")
+    past = DateTime.add(DateTime.utc_now(:microsecond), -60)
+
+    expired_file =
+      owner.uid
+      |> upload_png!(@second_png_base64, "expired.png")
+      |> Ecto.Changeset.change(expires_at: past)
+      |> Repo.update!()
+
+    assert {:ok, expired} =
+             CodexVision.adapt(owner.uid, file_request(Artifacts.public_id(expired_file)),
+               request_fallback: fn _subject_uid, _req ->
+                 flunk("expired file_id must be rejected before fallback")
+               end
+             )
+
+    assert text_for(expired) =~ "no vision fallback succeeded"
+
+    fallback_calls = :counters.new(1, [])
+
+    request_fallback = fn _subject_uid, _req ->
+      :counters.add(fallback_calls, 1, 1)
+
+      {:ok,
+       %{
+         body: %{
+           "output" => [
+             %{
+               "type" => "message",
+               "content" => [%{"type" => "output_text", "text" => "Shared PNG summary"}]
+             }
+           ]
+         }
+       }}
+    end
+
+    assert {:ok, first_adapted} =
+             CodexVision.adapt(owner.uid, file_request(Artifacts.public_id(owner_file)),
+               request_fallback: request_fallback
+             )
+
+    assert text_for(first_adapted) =~ "Shared PNG summary"
+    assert :counters.get(fallback_calls, 1) == 1
+
+    assert {:ok, cross_principal} =
+             CodexVision.adapt(other_agent.uid, file_request(Artifacts.public_id(owner_file)),
+               request_fallback: fn _subject_uid, _req ->
+                 flunk("cross-principal file_id must be rejected before fallback")
+               end
+             )
+
+    assert text_for(cross_principal) =~ "no vision fallback succeeded"
+
+    assert {:ok, second_adapted} =
+             CodexVision.adapt(other_agent.uid, file_request(Artifacts.public_id(other_file)),
+               request_fallback: fn _subject_uid, _req ->
+                 flunk("authorized copies of identical content must hit CodexVision.Cache")
+               end
+             )
+
+    assert text_for(second_adapted) =~ "Shared PNG summary"
+    assert :counters.get(fallback_calls, 1) == 1
+  end
+
+  defp upload_png!(subject_uid, base64, filename) do
+    path = Path.join(System.tmp_dir!(), "codex-vision-#{System.unique_integer([:positive])}.png")
+    File.write!(path, Base.decode64!(base64))
+    on_exit(fn -> File.rm(path) end)
+
+    {:ok, artifact} =
+      Artifacts.create_uploaded_file(
+        subject_uid,
+        %Plug.Upload{path: path, filename: filename, content_type: "image/png"},
+        %{"purpose" => "vision"}
+      )
+
+    artifact
+  end
+
+  defp file_request(file_id) do
+    %{
+      "input" => [
+        %{
+          "type" => "message",
+          "role" => "user",
+          "content" => [%{"type" => "input_image", "file_id" => file_id}]
+        }
+      ],
+      "__ankole_codex_vision" => %{
+        "input_modalities" => ["text"],
+        "vision_fallback" => %{
+          "selector" => "openrouter-vision/google/gemini-3-flash-preview",
+          "provider_options" => %{},
+          "input_modalities" => ["text", "image"]
+        }
+      }
+    }
+  end
+
+  defp text_for(%{"input" => [%{"content" => [%{"text" => text}]}]}), do: text
 end

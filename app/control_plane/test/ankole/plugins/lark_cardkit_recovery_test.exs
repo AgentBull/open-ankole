@@ -813,7 +813,7 @@ defmodule Ankole.Plugins.LarkAdapter.CardKitRecoveryTest do
 
       _client, :post, "im/v1/messages/:message_id/reply", opts ->
         send(parent, {:reply_target_attempt, opts})
-        {:error, %Error{code: 23_000, msg: "message was withdrawn"}}
+        {:error, %Error{code: 230_011, msg: "message was withdrawn"}}
 
       _client, :post, "im/v1/messages", opts ->
         send(parent, {:target_fallback_post, opts})

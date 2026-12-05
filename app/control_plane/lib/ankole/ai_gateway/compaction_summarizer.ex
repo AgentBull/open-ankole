@@ -14,7 +14,7 @@ defmodule Ankole.AIGateway.CompactionSummarizer do
   @summarizer_profile "light"
   @summarizer_max_output_tokens 8_192
   @summarizer_retry_max_output_tokens 16_384
-  @unusable_summary_reasons [:empty_compaction_summary, :invalid_summary_shape]
+  @unusable_summary_reasons [:empty_compaction_summary]
 
   def profile, do: @summarizer_profile
   def max_output_tokens, do: @summarizer_retry_max_output_tokens
@@ -305,25 +305,10 @@ defmodule Ankole.AIGateway.CompactionSummarizer do
   defp output_item_texts(_item), do: []
 
   defp summary_text(text) when is_binary(text) do
-    text = String.trim(text)
-
-    cond do
-      text == "" ->
-        {:error, :empty_compaction_summary}
-
-      not has_summary_heading?(text) ->
-        {:error, :invalid_summary_shape}
-
-      true ->
-        {:ok, text}
+    case String.trim(text) do
+      "" -> {:error, :empty_compaction_summary}
+      trimmed -> {:ok, trimmed}
     end
-  end
-
-  defp has_summary_heading?(text) do
-    text
-    |> String.trim()
-    |> String.split("\n")
-    |> Enum.any?(&String.starts_with?(&1, "## "))
   end
 
   defp context_length_error?(reason) do

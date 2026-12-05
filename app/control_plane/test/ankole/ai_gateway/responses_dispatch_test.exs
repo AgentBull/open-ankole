@@ -4297,6 +4297,106 @@ defmodule Ankole.AIGateway.ResponsesDispatchTest do
     assert Enum.any?(artifact.content["output"], &(&1 == search_output))
   end
 
+  test "provider history measures retained checkpoint items and the pending input" do
+    %{principal: agent} = agent_fixture()
+
+    image = fn base64_bytes ->
+      %{
+        "type" => "message",
+        "role" => "user",
+        "content" => [
+          %{
+            "type" => "input_image",
+            "image_url" => "data:image/webp;base64," <> String.duplicate("A", base64_bytes)
+          }
+        ]
+      }
+    end
+
+    assert {:ok, artifact} =
+             CompactionArtifacts.insert_artifact(%{
+               subject_uid: agent.uid,
+               summary_text: "## Active Task\nRedo the product images.",
+               retained_items: [image.(4_000_000)],
+               retention: %{},
+               usage: %{}
+             })
+
+    checkpoint = %Message{
+      id: artifact.id,
+      type: "checkpoint",
+      status: "complete",
+      content: [CompactionArtifacts.ref_item(artifact.id)]
+    }
+
+    later_row = %Message{type: "message", status: "complete", content: [image.(1_500_000)]}
+    history = [checkpoint, later_row]
+    current_input = [image.(1_500_000)]
+
+    assert {:ok, before_input} = Compaction.provider_history_items(agent.uid, history, [])
+    assert Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage(before_input) < 0.75
+
+    assert {:ok, with_input} =
+             Compaction.provider_history_items(agent.uid, history, current_input)
+
+    assert Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage(with_input) >= 0.75
+  end
+
+  test "auto-compaction prefers a safe verbatim tail within half of the provider history limit" do
+    %{principal: agent} = agent_fixture()
+    with_compaction_config(threshold: 0.75, max_threshold_tokens: 150_000, tail_rows: 4)
+
+    base_url =
+      start_recording_upstream(self(), fn request ->
+        assert request.body["model"] == "gpt-compact-light"
+
+        {:sse, 200,
+         openai_response_stream_events(
+           "resp_summary_provider_history_budget",
+           "gpt-compact-light",
+           "## Active Task\nRead the product history."
+         )}
+      end)
+
+    create_openai_compaction_provider!(agent, "provider-history-compaction", base_url)
+
+    text_rows = for index <- 1..6, do: [text_message("user", "read product #{index}")]
+
+    long_rows =
+      for index <- 1..4 do
+        for part <- 1..180, do: text_message("user", "product #{index} part #{part}")
+      end
+
+    history =
+      (text_rows ++ long_rows)
+      |> Enum.map(fn content ->
+        %Message{
+          id: UUIDv7.autogenerate(),
+          type: "message",
+          status: "complete",
+          content: content,
+          metadata: %{}
+        }
+      end)
+      |> List.update_at(-1, &%{&1 | metadata: camel_usage(200_000)})
+
+    assert {:ok, %{compaction: %{artifact_attrs: artifact_attrs}}} =
+             Compaction.maybe_plan_history(
+               agent.uid,
+               UUIDv7.autogenerate(),
+               history,
+               [],
+               %{},
+               %{"context_length" => 256_000}
+             )
+
+    assert artifact_attrs.retention["actual"] == 2
+
+    assert Ankole.AIGateway.ToolSearch.StreamLoop.provider_history_usage(
+             artifact_attrs.retained_items
+           ) <= 0.5
+  end
+
   test "auto-compaction fits the tail after crossing another client Tool Search pair" do
     %{principal: agent} = agent_fixture()
 

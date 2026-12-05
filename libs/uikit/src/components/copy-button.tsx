@@ -4,6 +4,7 @@ import { CopyRegular, LinkRegular } from '../icons'
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 
 import { useCopyFeedback } from '../hooks/use-copy-feedback'
+import { writeTextToClipboard } from '../lib/clipboard'
 import { cn } from '../lib/utils'
 import { Button } from './button'
 
@@ -91,7 +92,7 @@ function CopyButton({
       data-copied={copied || undefined}
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(typeof value === 'function' ? await value() : value)
+          await writeTextToClipboard(typeof value === 'function' ? await value() : value)
           setSwapped(true)
           markCopied(true)
           onCopied?.()
@@ -230,7 +231,7 @@ function SplitLinkField({
           try {
             const text = resolveValue ? await resolveValue() : url
             if (!text) return
-            await navigator.clipboard.writeText(text)
+            await writeTextToClipboard(text)
             report(true)
             onCopied?.()
           } catch (error) {

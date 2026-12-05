@@ -863,18 +863,16 @@ defmodule Ankole.AIGateway.ProgrammaticToolCalling do
     case Enum.reduce_while(calls, {:ok, []}, fn call, {:ok, memo_rev} ->
            case Map.get(bindings_by_identity, {call.namespace, call.name}) do
              binding when not is_nil(binding) ->
-               with {:ok, output} <- decode_binding_output(binding, call.output_item) do
-                 entry = %{
-                   "namespace" => elem(binding_identity(binding), 0),
-                   "name" => elem(binding_identity(binding), 1),
-                   "arguments" => call.arguments,
-                   "output" => output
-                 }
+               {:ok, output} = decode_binding_output(binding, call.output_item)
 
-                 {:cont, {:ok, [entry | memo_rev]}}
-               else
-                 {:error, reason} -> {:halt, {:error, reason}}
-               end
+               entry = %{
+                 "namespace" => elem(binding_identity(binding), 0),
+                 "name" => elem(binding_identity(binding), 1),
+                 "arguments" => call.arguments,
+                 "output" => output
+               }
+
+               {:cont, {:ok, [entry | memo_rev]}}
 
              nil ->
                {:halt, {:error, {:binding_missing, public_path(call.namespace, call.name)}}}

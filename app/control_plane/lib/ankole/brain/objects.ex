@@ -713,7 +713,7 @@ defmodule Ankole.Brain.Objects do
       body_specs =
         Enum.flat_map(segments, fn segment ->
           segment.text
-          |> Chunker.chunk_text(chunking)
+          |> Chunker.chunk_knowledge_text(object.slug, object.title, chunking)
           |> Enum.map(fn chunk ->
             %{content_kind: "body", audience_scope: segment.scope, text: chunk.text}
           end)

@@ -130,6 +130,59 @@ defmodule Ankole.AIGateway.HostedImageGenerationTest do
     assert error.message =~ "native image generation"
   end
 
+  test "history images beyond the route limit stay selectable instead of failing the request" do
+    %{principal: agent} = agent_fixture()
+
+    base_url =
+      start_upstream_server(fn request ->
+        case {request.method, request.path} do
+          {:get, "api/v1/models"} ->
+            {:json, 200, %{"data" => []}}
+
+          {:get, "api/v1/images/models"} ->
+            {:json, 200, %{"data" => [%{"id" => "openai/gpt-image-2"}]}}
+
+          {:get, "api/v1/images/models/openai/gpt-image-2/endpoints"} ->
+            {:json, 200,
+             %{
+               "endpoints" => [
+                 %{
+                   "provider_slug" => "openai",
+                   "provider_tag" => "openai/gpt-image-2:openai",
+                   "supports_streaming" => false,
+                   "supported_parameters" => %{
+                     "input_references" => %{"type" => "range", "min" => 0, "max" => 5}
+                   }
+                 }
+               ]
+             }}
+        end
+      end)
+
+    _provider_id = configure_openrouter_profiles(agent.uid, base_url, "history-reference-limit")
+    image = %{"type" => "input_image", "image_url" => "data:image/png;base64,#{@png_base64}"}
+
+    request = %{
+      "input" =>
+        for(
+          index <- 1..7,
+          do: %{
+            "role" => "user",
+            "content" => [image, %{"type" => "input_text", "text" => "photo #{index}"}]
+          }
+        ),
+      "tools" => [%{"type" => "image_generation"}]
+    }
+
+    assert {:ok, spec} =
+             ImageGeneration.prepare(agent.uid, request,
+               main_runtime: %{"provider_kind" => "openrouter"}
+             )
+
+    assert length(spec["resolved_references"]) == 7
+    assert spec["limits"]["max_input_references"] == 5
+  end
+
   test "zero tool budget still resolves native local inputs before dispatch" do
     %{principal: agent} = agent_fixture()
     provider_id = "openai-zero-image-budget-#{System.unique_integer([:positive])}"

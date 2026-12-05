@@ -183,6 +183,9 @@ builds one request from the row and the stored checkpoint, and records the
 result as the row outcome. Reconciling such a row repeats the same finalize,
 because the preview checkpoint records every provider mutation. A finalize can
 answer `unknown`, which the row records as `unknown_after_send`.
+For chunked previews, the checkpoint stays open until every required message
+write and surplus-message deletion succeeds. Recovery skips chunks whose
+rendered content matches the checkpoint.
 
 The checkpoint keys that name a provider surface belong to the reply-preview
 module. SignalsGateway asks that module which provider ids the checkpoint holds
@@ -399,7 +402,9 @@ Addressed batches use adaptive settle windows:
 - Long text waits 2,000 milliseconds.
 
 Neutral text keeps a 600 millisecond settle window. An attachment does not make
-an otherwise neutral group message address the Agent.
+an otherwise neutral group message address the Agent. When a same-sender
+message joins an addressed batch, SignalsGateway saves its provider copy in
+the same transaction.
 
 An adapter that must fetch attachment bytes first writes a pending attachment
 observation. While it holds the existing entry lock, SignalsGateway assigns each
@@ -416,6 +421,8 @@ waits for all pending attachments, with a four second materialization cap.
 An addressed batch accepts at most eight entries.
 Its normal text budget is 4,000 characters.
 Long-text continuation can extend the batch to 8,000 characters.
+A repeated observation of an existing source entry updates it in the open
+batch without taking another slot or closing the batch.
 
 For `may_intervene` messages, the batch waits 15 seconds after the newest
 message and never remains open longer than five minutes.

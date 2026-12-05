@@ -47,7 +47,7 @@ defmodule Ankole.Brain.RelationsTest do
     assert {:ok, current} = Objects.reconcile_chunks(old)
     assert current.body == "The current body."
     chunk = Repo.get_by!(Chunk, object_id: old.id, chunk_index: 0)
-    assert chunk.chunk_text == "The current body."
+    assert chunk.chunk_text == "[notes > relation-source]\nThe current body."
 
     vector = Pgvector.new(List.duplicate(0.5, 4096))
     assert {:ok, :stale} = Objects.record_chunk_embedding(old_chunk, {:ok, vector, "old-model"})

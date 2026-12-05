@@ -91,7 +91,13 @@ defmodule Ankole.Plugins.DiscordAdapter.ReplyPreview do
       when stage in [:checkpoint, :source_entry],
       do: :discord_partial_delivery
 
-  def classify_error(_reason, :upsert, true), do: :discord_partial_delivery
+  def classify_error(reason, :upsert, true) do
+    case ErrorPolicy.normalize_delivery_result({:error, reason}) do
+      {:error, {:reply_delivery, :retryable, _detail}} -> reason
+      _other -> :discord_partial_delivery
+    end
+  end
+
   def classify_error(reason, _stage, _changed?), do: reason
 
   defp post_message(client, event, chunk, channel, index) do

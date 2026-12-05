@@ -1,3 +1,5 @@
+import { BUILTIN_SKILLS_ROOT } from '../core/agent-home-paths'
+
 export type CommandEnvOptions = {
   home?: string
   ankoleAgentHome?: string
@@ -77,6 +79,7 @@ export function commandEnv(
     ENV: process.env.ENV ?? inputEnv?.ENV ?? shellBootstrap,
     CODEX_UNSAFE_ALLOW_NO_SANDBOX: process.env.CODEX_UNSAFE_ALLOW_NO_SANDBOX ?? '1',
     ANKOLE_AGENT_HOME: options.home ?? process.env.ANKOLE_AGENT_HOME ?? '/agents',
+    ANKOLE_BUILTIN_SKILLS_ROOT: BUILTIN_SKILLS_ROOT,
     // Operator WorkerEnv, then caller variables.
     ...Object.fromEntries(injectableWorkerEnv(options.workerEnv)),
     ...Object.fromEntries(Object.entries(inputEnv ?? {}).filter(([key]) => ENV_NAME_FORMAT.test(key))),

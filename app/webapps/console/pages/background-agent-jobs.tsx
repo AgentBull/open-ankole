@@ -304,7 +304,7 @@ function BackgroundAgentJobsForScope({ scope }: { scope: AgentScope }) {
         attribute selector wins — so the panel silently stayed at `max-w-sm`.
       */}
       <Sheet open={selectedID !== undefined} onOpenChange={open => !open && closeBackgroundAgentJob()}>
-        <SheetContent closeLabel={t('common.close')} className="w-full data-[side=right]:sm:max-w-[min(80rem,92vw)]">
+        <SheetContent closeLabel={t('common.close')} className="w-full sm:max-w-[min(80rem,92vw)]">
           <SheetHeader className="gap-3 border-b border-border-subtle pb-6">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 pr-10">
               <SheetTitle className="min-w-0 break-words">

@@ -19,8 +19,11 @@ defmodule Ankole.Plugins.WeComAdapterTest do
   alias Ankole.SignalsGateway
   alias Ankole.SignalsGateway.Adapters
   alias Ankole.SignalsGateway.AdapterContext
+  alias Ankole.SignalsGateway.ActorRuntime.Schemas.AgentComputerWorker
   alias Ankole.SignalsGateway.Channel
   alias Ankole.SignalsGateway.OutboxEntry
+  alias Ankole.WeComBotTestServer
+  alias Ankole.WorkerFilesFake
 
   setup do
     previous = Req.default_options()
@@ -466,6 +469,164 @@ defmodule Ankole.Plugins.WeComAdapterTest do
       )
 
     assert {:error, :no_reply_anchor} = Outbox.send(outbox)
+  end
+
+  test "expired respond anchor 846605/846608 falls back to proactive send for text and cards, and requires operator action for media" do
+    {binding, config} = setup_chat_binding()
+
+    responses = %{
+      "aibot_respond_msg" => fn _req_id, body ->
+        case body["msgtype"] do
+          "markdown" ->
+            {:error,
+             WeComOpenAPI.Error.from_ack(%{
+               "errcode" => 846_605,
+               "errmsg" => "req_id expired"
+             })}
+
+          "template_card" ->
+            {:error,
+             WeComOpenAPI.Error.from_ack(%{
+               "errcode" => 846_608,
+               "errmsg" => "stream expired"
+             })}
+
+          "image" ->
+            {:error,
+             WeComOpenAPI.Error.from_ack(%{
+               "errcode" => 846_605,
+               "errmsg" => "req_id expired"
+             })}
+        end
+      end,
+      "aibot_upload_media_init" => fn req_id, _body ->
+        {:ok,
+         %{"headers" => %{"req_id" => req_id}, "errcode" => 0, "body" => %{"upload_id" => "up-1"}}}
+      end,
+      "aibot_upload_media_chunk" => fn req_id, _body ->
+        {:ok, %{"headers" => %{"req_id" => req_id}, "errcode" => 0, "body" => %{}}}
+      end,
+      "aibot_upload_media_finish" => fn req_id, _body ->
+        {:ok,
+         %{
+           "headers" => %{"req_id" => req_id},
+           "errcode" => 0,
+           "body" => %{"media_id" => "media-1"}
+         }}
+      end
+    }
+
+    WeComBotTestServer.start(config, fn cmd, req_id, body ->
+      case Map.fetch(responses, cmd) do
+        {:ok, response} -> response.(req_id, body)
+        :error -> {:ok, %{"errcode" => 0, "body" => %{"msgid" => "proactive-#{req_id}"}}}
+      end
+    end)
+
+    fresh_at = DateTime.to_iso8601(DateTime.utc_now())
+
+    seed_channel("wecom:expired-anchor", %{
+      kind: :im_group,
+      metadata: %{"last_req_id" => "req-expired", "last_req_at" => fresh_at}
+    })
+
+    assert {:ok, _result} =
+             Outbox.send(
+               outbox_entry(binding,
+                 signal_channel_id: "wecom:expired-anchor",
+                 fallback_visible_text: "hello fallback"
+               )
+             )
+
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-expired", %{"msgtype" => "markdown"}}
+    assert_receive {:bot_frame, "aibot_send_msg", _req, %{"msgtype" => "markdown"} = send_body}
+    assert send_body["chatid"] == "expired-anchor"
+    assert send_body["markdown"]["content"] == "hello fallback"
+
+    card_intent =
+      outbox_entry(binding,
+        signal_channel_id: "wecom:expired-anchor",
+        operation: :card,
+        payload: %{
+          "interactive_output" => %{
+            "interaction_id" => "int-exp",
+            "control_id" => "choice",
+            "source_actor_event_id" => "evt-exp",
+            "version" => 1,
+            "choices" => [%{"id" => "opt-a", "label" => "继续", "value" => "a"}]
+          }
+        },
+        fallback_visible_text: "请选择"
+      )
+
+    assert {:ok, _card_result} = Outbox.send(card_intent)
+
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-expired",
+                    %{"msgtype" => "template_card"}}
+
+    assert_receive {:bot_frame, "aibot_send_msg", _req, %{"msgtype" => "template_card"}}
+
+    settled_intent =
+      outbox_entry(binding,
+        signal_channel_id: "wecom:expired-anchor",
+        operation: :card,
+        payload: %{
+          "interactive_output" => %{
+            "interaction_id" => "int-settled",
+            "control_id" => "choice",
+            "source_actor_event_id" => "evt-settled",
+            "state" => "answered",
+            "choices" => [%{"id" => "opt-a", "label" => "A", "value" => "a"}]
+          }
+        },
+        fallback_visible_text: "已选择 A"
+      )
+
+    assert {:ok, _settled_result} = Outbox.send(settled_intent)
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-expired", %{"msgtype" => "markdown"}}
+
+    assert_receive {:bot_frame, "aibot_send_msg", _req,
+                    %{"msgtype" => "markdown", "markdown" => %{"content" => "已选择 A"}}}
+
+    route = "wecom-worker-file-#{System.unique_integer([:positive])}"
+    now = DateTime.utc_now(:microsecond)
+
+    Repo.insert!(%AgentComputerWorker{
+      worker_id: route,
+      incarnation_id: Ecto.UUID.generate(),
+      status: "ready",
+      version: "test",
+      capacity: %{},
+      load: %{},
+      transport_route: route,
+      last_worker_heartbeat_at: now,
+      started_at: now,
+      metadata: %{"runtime" => "test"}
+    })
+
+    WorkerFilesFake.start!(route, on_read: fn _path -> {:ok, "png-bytes"} end)
+
+    media_intent =
+      outbox_entry(binding,
+        signal_channel_id: "wecom:expired-anchor",
+        operation: :post,
+        payload: %{
+          "attachments" => [
+            %{
+              "name" => "a.png",
+              "user_files_relative_path" => "sent/abababababababab/a.png"
+            }
+          ]
+        }
+      )
+
+    assert {:error,
+            {:reply_delivery, :operator_action_required,
+             %{"code" => "respond_window_expired_for_media", "errcode" => 846_605}}} =
+             Outbox.send(media_intent)
+
+    assert_receive {:bot_frame, "aibot_respond_msg", "req-expired", %{"msgtype" => "image"}}
+    refute_receive {:bot_frame, "aibot_send_msg", _req, _body}, 50
   end
 
   # --- identity provider -----------------------------------------------------

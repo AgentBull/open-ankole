@@ -3,6 +3,10 @@ defmodule SlackOpenAPI do
 
   alias SlackOpenAPI.{Client, Error}
 
+  @default_max_download_bytes 25 * 1024 * 1024
+  @doc "Maximum inbound Slack file size in bytes."
+  def download_limit_bytes, do: @default_max_download_bytes
+
   @spec get(Client.t(), String.t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def get(%Client{} = client, method, opts \\ []) do
     request(client, :get, method, opts)
@@ -14,22 +18,31 @@ defmodule SlackOpenAPI do
   end
 
   @spec download(Client.t(), String.t(), keyword()) ::
-          {:ok, %{body: binary(), filename: String.t() | nil}} | {:error, Error.t()}
+          {:ok, %{body: binary(), filename: String.t() | nil}}
+          | {:error, Error.t() | :file_too_large}
   def download(%Client{} = client, url, opts \\ []) when is_binary(url) do
     headers = bearer_headers(Client.bot_token(client))
+    {max_bytes, req_extra_opts} = pop_max_bytes!(opts)
 
     req_opts =
       [method: :get, url: url, headers: headers, redirect: true, decode_body: false]
       |> Keyword.merge(client.req_options)
-      |> Keyword.merge(opts)
+      |> Keyword.merge(req_extra_opts)
+      |> Keyword.put(:into, stream_download_collector(max_bytes))
 
     case Req.request(req_opts) do
-      {:ok, %Req.Response{status: status, body: body, headers: headers}}
-      when status in 200..299 and is_binary(body) ->
-        {:ok, %{body: body, filename: filename_from_headers(headers)}}
-
       {:ok, %Req.Response{} = response} ->
-        {:error, response_error(response)}
+        case Req.Response.get_private(response, :slack_download, {0, []}) do
+          :file_too_large ->
+            {:error, :file_too_large}
+
+          {_size, chunks} ->
+            body = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+
+            if response.status in 200..299,
+              do: {:ok, %{body: body, filename: filename_from_headers(response.headers)}},
+              else: {:error, response_error(%{response | body: body})}
+        end
 
       {:error, reason} ->
         {:error, %Error{reason: :transport, raw: reason}}
@@ -228,4 +241,34 @@ defmodule SlackOpenAPI do
   defp put_present(map, key, value), do: Map.put(map, key, value)
   defp maybe_put_req(opts, _key, nil), do: opts
   defp maybe_put_req(opts, key, value), do: Keyword.put(opts, key, value)
+
+  defp pop_max_bytes!(opts) do
+    case Keyword.pop(opts, :max_bytes, @default_max_download_bytes) do
+      {nil, rest} ->
+        {@default_max_download_bytes, rest}
+
+      {limit, rest} when is_integer(limit) and limit >= 0 ->
+        {limit, rest}
+
+      {limit, _rest} ->
+        raise ArgumentError,
+              "expected :max_bytes to be a non-negative integer, got: #{inspect(limit)}"
+    end
+  end
+
+  defp stream_download_collector(max_bytes) do
+    fn {:data, chunk}, {request, response} when is_binary(chunk) ->
+      {received, chunks} = Req.Response.get_private(response, :slack_download, {0, []})
+      bytes = received + byte_size(chunk)
+
+      if bytes > max_bytes do
+        response = Req.Response.put_private(response, :slack_download, :file_too_large)
+        request = Req.Request.put_option(request, :retry, false)
+        {:halt, Req.Request.halt(request, response)}
+      else
+        {:cont,
+         {request, Req.Response.put_private(response, :slack_download, {bytes, [chunk | chunks]})}}
+      end
+    end
+  end
 end

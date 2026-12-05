@@ -534,30 +534,33 @@ defmodule Ankole.SignalsGateway.InboundBatches do
          now
        ) do
     {prefix, tail} = split_addressable_tail(batch.entries, fact.sender_key)
-    addressed_entries = tail ++ [entry]
 
-    case prefix do
-      [] ->
-        batch
-        |> upgrade_neutral_batch_to_addressed(repo, addressed_entries, policy, now)
-        |> inbound_result(:accepted)
+    with {:ok, mirrored_tail} <- mirror_addressed_tail(repo, batch, binding, tail, now) do
+      addressed_entries = mirrored_tail ++ [entry]
 
-      [_ | _] ->
-        with {:ok, closed_prefix} <-
-               close_or_replace_neutral_prefix(repo, batch, prefix, tail, now),
-             {:ok, result} <-
-               append_addressed_inbound_entry(
-                 nil,
-                 repo,
-                 binding,
-                 channel,
-                 fact,
-                 addressed_entries,
-                 policy,
-                 now
-               ) do
-          {:ok, put_finalized_actor_events(result, closed_prefix.finalized_actor_events)}
-        end
+      case prefix do
+        [] ->
+          batch
+          |> upgrade_neutral_batch_to_addressed(repo, addressed_entries, policy, now)
+          |> inbound_result(:accepted)
+
+        [_ | _] ->
+          with {:ok, closed_prefix} <-
+                 close_or_replace_neutral_prefix(repo, batch, prefix, tail, now),
+               {:ok, result} <-
+                 append_addressed_inbound_entry(
+                   nil,
+                   repo,
+                   binding,
+                   channel,
+                   fact,
+                   addressed_entries,
+                   policy,
+                   now
+                 ) do
+            {:ok, put_finalized_actor_events(result, closed_prefix.finalized_actor_events)}
+          end
+      end
     end
   end
 
@@ -606,27 +609,33 @@ defmodule Ankole.SignalsGateway.InboundBatches do
          policy,
          now
        ) do
-    cond do
-      batch.requester_sender_key == fact.sender_key and addressable_neutral_entry?(entry) and
-          not addressed_batch_full?(batch.entries, entry) ->
-        batch
-        |> update_inbound_batch(repo, [entry], now)
-        |> inbound_result(:accepted)
+    if batch.requester_sender_key == fact.sender_key and addressable_neutral_entry?(entry) do
+      with {:ok, entry, mirror} <- ensure_mirrored_batch_entry(repo, batch, binding, entry, now),
+           {:ok, result} <-
+             append_addressed_follow_up(batch, repo, fact, entry, policy, now) do
+        {:ok, maybe_put_result(result, :signal_entry, mirror)}
+      end
+    else
+      with {:ok, closed} <- finalize_inbound_batch_in_tx(repo, batch, now),
+           {:ok, result} <-
+             append_neutral_inbound_entry(nil, repo, binding, channel, fact, entry, policy, now) do
+        {:ok, merge_finalized_actor_events(result, closed)}
+      end
+    end
+  end
 
-      batch.requester_sender_key == fact.sender_key and addressable_neutral_entry?(entry) ->
-        with {:ok, closed} <- finalize_inbound_batch_in_tx(repo, batch, now),
-             {:ok, result} <-
-               create_inbound_batch(repo, fact, policy, "addressed", [entry], now)
-               |> inbound_result(:accepted) do
-          {:ok, merge_finalized_actor_events(result, closed)}
-        end
-
-      true ->
-        with {:ok, closed} <- finalize_inbound_batch_in_tx(repo, batch, now),
-             {:ok, result} <-
-               append_neutral_inbound_entry(nil, repo, binding, channel, fact, entry, policy, now) do
-          {:ok, merge_finalized_actor_events(result, closed)}
-        end
+  defp append_addressed_follow_up(batch, repo, fact, entry, policy, now) do
+    if addressed_batch_full?(batch.entries, entry) do
+      with {:ok, closed} <- finalize_inbound_batch_in_tx(repo, batch, now),
+           {:ok, result} <-
+             create_inbound_batch(repo, fact, policy, "addressed", [entry], now)
+             |> inbound_result(:accepted) do
+        {:ok, merge_finalized_actor_events(result, closed)}
+      end
+    else
+      batch
+      |> update_inbound_batch(repo, [entry], now)
+      |> inbound_result(:accepted)
     end
   end
 
@@ -1175,6 +1184,32 @@ defmodule Ankole.SignalsGateway.InboundBatches do
     end
   end
 
+  defp mirror_addressed_tail(repo, batch, binding, tail, now) do
+    tail
+    |> Enum.map(fn entry ->
+      with {:ok, entry, _mirror} <- ensure_mirrored_batch_entry(repo, batch, binding, entry, now),
+           do: {:ok, entry}
+    end)
+    |> collect_results()
+  end
+
+  defp ensure_mirrored_batch_entry(_repo, _batch, _binding, %{"mirrored" => true} = entry, _now),
+    do: {:ok, entry, nil}
+
+  defp ensure_mirrored_batch_entry(repo, batch, binding, entry, now) do
+    with {:ok, mirror} <- mirror_batch_entry(repo, batch, binding, entry, now) do
+      updated =
+        Map.merge(entry, %{
+          "mirrored" => true,
+          "document_id" => mirror.document_id,
+          "attachments" => mirror.attachments,
+          "content_hash" => mirror.content_hash
+        })
+
+      {:ok, updated, mirror}
+    end
+  end
+
   defp mirror_batch_entry(repo, batch, binding, entry, now) do
     attrs = %{
       agent_uid: batch.agent_uid,
@@ -1265,7 +1300,13 @@ defmodule Ankole.SignalsGateway.InboundBatches do
   defp structured_non_bot_mention?(_mention, _agent_uid), do: false
 
   defp addressed_batch_full?(entries, entry) do
-    length(entries) >= @addressed_max_entries or text_budget_full?(entries, entry)
+    identity = batch_entry_identity(entry)
+
+    if identity && Enum.any?(entries, &(batch_entry_identity(&1) == identity)) do
+      false
+    else
+      length(entries) >= @addressed_max_entries or text_budget_full?(entries, entry)
+    end
   end
 
   defp text_budget_full?(entries, entry) do

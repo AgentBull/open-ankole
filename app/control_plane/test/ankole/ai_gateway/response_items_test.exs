@@ -606,6 +606,23 @@ defmodule Ankole.AIGateway.ResponseItemsTest do
     assert call_item["call_id"] == "call_1"
   end
 
+  test "executable_in_ledger?/2 requires an open, preceding executable enclosing program" do
+    prog = program("prog_1")
+    child = function_call("prog_1_c0", "lookup", caller("prog_1"))
+    closed = program_output("prog_1")
+
+    assert %{error: nil, ledger: open_ledger} = ResponseItems.analyze_history([prog, child])
+    assert ResponseItems.executable_in_ledger?(open_ledger, child)
+
+    assert %{error: nil, ledger: closed_ledger} =
+             ResponseItems.analyze_history([prog, child, closed])
+
+    refute ResponseItems.executable_in_ledger?(closed_ledger, child)
+
+    assert %{error: nil, ledger: reversed_ledger} = ResponseItems.analyze_history([child, prog])
+    refute ResponseItems.executable_in_ledger?(reversed_ledger, child)
+  end
+
   defp function_call(call_id, name, caller \\ nil) do
     %{
       "type" => "function_call",

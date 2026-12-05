@@ -11,6 +11,34 @@ defmodule Ankole.Logging do
 
   @type fields :: map() | keyword()
 
+  @doc "Builds failure diagnostics without exception messages or function arguments."
+  @spec failure_fields(:error | :exit | :throw, term(), list()) :: map()
+  def failure_fields(kind, reason, stacktrace) when kind in [:error, :exit, :throw] do
+    failure =
+      if kind == :error,
+        do: Exception.normalize(kind, reason, stacktrace).__struct__,
+        else: kind
+
+    frames =
+      Enum.map(stacktrace, fn {module, function, arity_or_arguments, location} ->
+        arity =
+          if is_list(arity_or_arguments), do: length(arity_or_arguments), else: arity_or_arguments
+
+        {module, function, arity, Keyword.take(location, [:file, :line])}
+      end)
+
+    %{failure: Atom.to_string(failure), stacktrace: Exception.format_stacktrace(frames)}
+    |> Map.merge(reason_fields(reason))
+  end
+
+  defp reason_fields(reason) when is_atom(reason), do: %{reason: Atom.to_string(reason)}
+
+  defp reason_fields(reason) when is_tuple(reason) and tuple_size(reason) > 0 do
+    reason_fields(elem(reason, 0))
+  end
+
+  defp reason_fields(_reason), do: %{}
+
   @spec debug(String.t() | atom(), String.t(), fields()) :: :ok
   def debug(event, message, fields \\ %{}), do: log(:debug, event, message, fields)
 

@@ -8,6 +8,7 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
   chunk.
   """
 
+  alias Ankole.Repo
   alias Ankole.SignalsGateway.ActorEvent
   alias Ankole.SignalsGateway.Actors
   alias Ankole.SignalsGateway.ReplyInteractionState
@@ -95,19 +96,23 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
        ) do
     existing = checkpoint |> message_records() |> Map.new(&{&1["index"], &1})
 
-    with {:ok, records, responses, changed?, provider_thread_id} <-
+    initial_thread_id =
+      default_thread_id || checkpoint["provider_thread_id"] ||
+        request.actor_event.provider_thread_id
+
+    with {:ok, records, responses, changed?, last_checkpoint, provider_thread_id} <-
            upsert_chunks(
              request,
              provider,
              adapter_id,
              context,
-             default_thread_id,
+             initial_thread_id,
              checkpoint,
              presentation,
              chunks,
              existing
            ),
-         {:ok, records} <-
+         {:ok, records, changed?, last_checkpoint} <-
            delete_surplus(
              request,
              provider,
@@ -118,34 +123,45 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
              length(chunks),
              records,
              existing,
-             changed?
+             changed?,
+             last_checkpoint,
+             provider_thread_id
+           ),
+         messages = records |> retained_records(length(chunks)) |> sorted_message_records(),
+         first_id = first_message_id(messages),
+         next_checkpoint =
+           build_checkpoint(
+             checkpoint,
+             messages,
+             presentation,
+             request,
+             adapter_id,
+             provider_thread_id,
+             true
+           ),
+         :ok <-
+           maybe_persist_final_checkpoint(
+             last_checkpoint,
+             next_checkpoint,
+             changed?,
+             request,
+             provider,
+             first_id,
+             provider_thread_id
            ) do
-      messages = records |> retained_records(length(chunks)) |> sorted_message_records()
-      first_id = first_message_id(messages)
-      checkpoint = build_checkpoint(checkpoint, messages, presentation, request, adapter_id)
-
-      with :ok <-
-             record_source_entry(
-               provider,
-               request.actor_event,
-               first_id,
-               provider_thread_id,
-               changed?
-             ) do
-        {:ok,
-         %{
-           created_source_entry_id: first_id,
-           provider_thread_id: provider_thread_id,
-           reply_preview_checkpoint: checkpoint,
-           raw_payload: %{"messages" => Enum.reverse(responses)},
-           recovery_state: %{
-             "message_id" => first_id,
-             "messages" => messages,
-             "streaming_state" => checkpoint["streaming_state"]
-           }
+      {:ok,
+       %{
+         created_source_entry_id: first_id,
+         provider_thread_id: provider_thread_id,
+         reply_preview_checkpoint: next_checkpoint,
+         raw_payload: %{"messages" => Enum.reverse(responses)},
+         recovery_state: %{
+           "message_id" => first_id,
+           "messages" => messages,
+           "streaming_state" => next_checkpoint["streaming_state"]
          }
-         |> maybe_put_payload(request.outbox)}
-      end
+       }
+       |> maybe_put_payload(request.outbox)}
     end
   end
 
@@ -163,48 +179,61 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
     chunks
     |> Enum.with_index()
     |> Enum.reduce_while(
-      {:ok, existing, [], false, default_thread_id},
-      fn {chunk, index}, {:ok, records, responses, changed?, provider_thread_id} ->
+      {:ok, existing, [], false, checkpoint, default_thread_id},
+      fn {chunk, index},
+         {:ok, records, responses, changed?, last_checkpoint, provider_thread_id} ->
         current = Map.get(records, index)
+        digest = chunk_digest(chunk)
 
-        case provider.upsert_message(context, request.actor_event, current, chunk, index) do
-          {:ok, %{"message_id" => message_id} = message, response, response_thread_id}
-          when is_binary(message_id) and message_id != "" ->
-            message = Map.put(message, "index", index)
-            records = Map.put(records, index, message)
-            provider_thread_id = provider_thread_id || response_thread_id
+        if chunk_unchanged?(current, digest) do
+          {:cont,
+           {:ok, records, responses, changed?, last_checkpoint,
+            provider_thread_id || current["provider_thread_id"]}}
+        else
+          case provider.upsert_message(context, request.actor_event, current, chunk, index) do
+            {:ok, %{"message_id" => message_id} = message, response, response_thread_id}
+            when is_binary(message_id) and message_id != "" ->
+              next_thread_id = provider_thread_id || response_thread_id
+              message = message |> Map.put("index", index) |> Map.put("digest", digest)
+              records = Map.put(records, index, message)
 
-            case stage_checkpoint(
-                   request,
-                   provider,
-                   adapter_id,
-                   checkpoint,
-                   records,
-                   presentation,
-                   provider_thread_id
-                 ) do
-              :ok ->
-                {:cont, {:ok, records, [response | responses], true, provider_thread_id}}
+              case stage_checkpoint(
+                     request,
+                     provider,
+                     adapter_id,
+                     checkpoint,
+                     records,
+                     presentation,
+                     next_thread_id
+                   ) do
+                {:ok, staged} ->
+                  {:cont, {:ok, records, [response | responses], true, staged, next_thread_id}}
 
-              {:error, _reason} = error ->
-                {:halt, error}
-            end
+                {:error, _reason} = error ->
+                  {:halt, error}
+              end
 
-          {:ok, invalid_message, _response, _response_thread_id} ->
-            {:halt,
-             failure(
-               provider,
-               {:invalid_message_record, invalid_message},
-               :upsert,
-               changed?
-             )}
+            {:ok, invalid_message, _response, _response_thread_id} ->
+              {:halt,
+               failure(
+                 provider,
+                 {:invalid_message_record, invalid_message},
+                 :upsert,
+                 changed? or index > 0
+               )}
 
-          {:error, reason} ->
-            {:halt, failure(provider, reason, :upsert, changed?)}
+            {:error, reason} ->
+              {:halt, failure(provider, reason, :upsert, changed? or index > 0)}
 
-          invalid ->
-            {:halt,
-             failure(provider, {:invalid_message_upsert_result, invalid}, :upsert, changed?)}
+            invalid ->
+              {:halt,
+               failure(
+                 provider,
+                 {:invalid_message_upsert_result, invalid},
+                 :upsert,
+                 changed? or index > 0
+               )}
+          end
         end
       end
     )
@@ -219,24 +248,88 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
          presentation,
          provider_thread_id
        ) do
+    messages = sorted_message_records(records)
+
     staged =
-      checkpoint
-      |> build_checkpoint(sorted_message_records(records), presentation, request, adapter_id)
+      build_checkpoint(
+        checkpoint,
+        messages,
+        presentation,
+        request,
+        adapter_id,
+        provider_thread_id,
+        false
+      )
 
-    case Actors.put_reply_preview_checkpoint(request.actor_event.id, staged) do
-      {:ok, _event} ->
-        case first_message_id(sorted_message_records(records)) do
-          id when is_binary(id) ->
-            record_source_entry(provider, request.actor_event, id, provider_thread_id, true)
-
-          nil ->
-            :ok
-        end
-
-      {:error, reason} ->
-        failure(provider, reason, :checkpoint, true)
+    with :ok <-
+           persist_checkpoint(
+             request,
+             provider,
+             staged,
+             first_message_id(messages),
+             provider_thread_id,
+             true
+           ) do
+      {:ok, staged}
     end
   end
+
+  defp maybe_persist_final_checkpoint(
+         last_checkpoint,
+         last_checkpoint,
+         _changed?,
+         _request,
+         _provider,
+         _first_id,
+         _provider_thread_id
+       ),
+       do: :ok
+
+  defp maybe_persist_final_checkpoint(
+         _last_checkpoint,
+         next_checkpoint,
+         changed?,
+         request,
+         provider,
+         first_id,
+         provider_thread_id
+       ) do
+    persist_checkpoint(
+      request,
+      provider,
+      next_checkpoint,
+      first_id,
+      provider_thread_id,
+      changed?
+    )
+  end
+
+  defp persist_checkpoint(request, provider, staged, first_id, provider_thread_id, changed?) do
+    event = request.actor_event
+
+    Repo.transact(fn _repo ->
+      case Actors.put_reply_preview_checkpoint(event.id, staged) do
+        {:ok, _updated} ->
+          case record_source_entry(event, first_id, provider_thread_id) do
+            :ok -> {:ok, :recorded}
+            {:error, reason} -> {:error, {:source_entry, reason}}
+          end
+
+        {:error, reason} ->
+          {:error, {:checkpoint, reason}}
+      end
+    end)
+    |> case do
+      {:ok, :recorded} -> :ok
+      {:error, {stage, reason}} -> failure(provider, reason, stage, changed?)
+    end
+  end
+
+  defp record_source_entry(event, source_entry_id, provider_thread_id)
+       when is_binary(source_entry_id),
+       do: Actors.record_reply_preview_source_entry(event.id, source_entry_id, provider_thread_id)
+
+  defp record_source_entry(_event, nil, _provider_thread_id), do: :ok
 
   defp delete_surplus(
          request,
@@ -248,12 +341,16 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
          retained_count,
          records,
          existing,
-         changed?
+         changed?,
+         last_checkpoint,
+         provider_thread_id
        ) do
     existing
     |> Enum.filter(fn {index, _message} -> index >= retained_count end)
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.reduce_while({:ok, records}, fn {index, message}, {:ok, records} ->
+    |> Enum.reduce_while({:ok, records, changed?, last_checkpoint}, fn {index, message},
+                                                                       {:ok, records, _changed?,
+                                                                        _last_checkpoint} ->
       case provider.delete_message(context, request.actor_event, message) do
         :ok ->
           records = Map.delete(records, index)
@@ -265,9 +362,9 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
                  checkpoint,
                  records,
                  presentation,
-                 nil
+                 provider_thread_id
                ) do
-            :ok -> {:cont, {:ok, records}}
+            {:ok, staged} -> {:cont, {:ok, records, true, staged}}
             {:error, _reason} = error -> {:halt, error}
           end
 
@@ -280,24 +377,21 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
     end)
   end
 
-  defp record_source_entry(provider, event, source_entry_id, provider_thread_id, changed?)
-       when is_binary(source_entry_id) do
-    case Actors.record_reply_preview_source_entry(
-           event.id,
-           source_entry_id,
-           provider_thread_id
-         ) do
-      :ok -> :ok
-      {:error, reason} -> failure(provider, reason, :source_entry, changed?)
-    end
-  end
-
-  defp record_source_entry(_provider, _event, nil, _provider_thread_id, _changed?),
-    do: :ok
-
-  defp build_checkpoint(checkpoint, messages, presentation, request, adapter_id) do
+  defp build_checkpoint(
+         checkpoint,
+         messages,
+         presentation,
+         request,
+         adapter_id,
+         provider_thread_id,
+         final?
+       ) do
     previous = checkpoint["presentation"]
-    terminal? = request.mode == :terminal or ReplyPresentation.terminal_state?(presentation)
+
+    terminal? =
+      final? and (request.mode == :terminal or ReplyPresentation.terminal_state?(presentation))
+
+    thread_id = provider_thread_id || checkpoint["provider_thread_id"]
 
     checkpoint
     |> Map.merge(%{
@@ -310,10 +404,27 @@ defmodule Ankole.Plugins.ChunkedMessagePreview do
       "presentation" => ReplyPresentation.checkpoint(presentation),
       "streaming_state" => if(terminal?, do: "closed", else: "open")
     })
+    |> maybe_put_thread_id(thread_id)
     |> put_previous_presentation(previous, presentation)
     |> Map.delete("refresh_pending")
     |> Map.delete("refresh_reason")
     |> Map.delete("recovery_state")
+  end
+
+  defp maybe_put_thread_id(checkpoint, id) when is_binary(id) and id != "",
+    do: Map.put(checkpoint, "provider_thread_id", id)
+
+  defp maybe_put_thread_id(checkpoint, _id), do: checkpoint
+
+  defp chunk_unchanged?(%{"message_id" => message_id, "digest" => digest}, digest)
+       when is_binary(message_id) and message_id != "",
+       do: true
+
+  defp chunk_unchanged?(_current, _digest), do: false
+
+  defp chunk_digest(chunk) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(chunk, [:deterministic]))
+    |> Base.encode16(case: :lower)
   end
 
   defp put_previous_presentation(checkpoint, previous, presentation) when is_map(previous) do

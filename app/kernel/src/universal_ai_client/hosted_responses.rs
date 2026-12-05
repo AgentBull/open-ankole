@@ -1086,10 +1086,12 @@ fn hidden_function_tool(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("auto");
+    let max_refs = max_input_references(image_spec);
+    let editable = !reference_aliases.is_empty() && max_refs != Some(0);
     let actions = match configured_action {
         "generate" => vec![json!("generate")],
         "edit" => vec![json!("edit")],
-        _action if reference_aliases.is_empty() => vec![json!("generate")],
+        _action if !editable => vec![json!("generate")],
         _action => vec![json!("generate"), json!("edit")],
     };
     let input_image_items = if reference_aliases.is_empty() {
@@ -1097,10 +1099,12 @@ fn hidden_function_tool(
     } else {
         json!({"type": "string", "enum": reference_aliases})
     };
-    let input_image_refs = if references.values.is_empty() || configured_action == "generate" {
-        json!({"type": "array", "items": input_image_items, "maxItems": 0})
-    } else {
-        json!({"type": "array", "items": input_image_items})
+    let input_image_refs = match max_refs {
+        _ if !editable || configured_action == "generate" => {
+            json!({"type": "array", "items": input_image_items, "maxItems": 0})
+        }
+        Some(max) => json!({"type": "array", "items": input_image_items, "maxItems": max}),
+        None => json!({"type": "array", "items": input_image_items}),
     };
 
     json!({
@@ -1292,6 +1296,25 @@ async fn execute_hidden_call(
             });
         }
     };
+    match max_input_references(image_spec) {
+        Some(0) if action == "edit" => {
+            return Ok(HiddenCallResult::Invalid {
+                internal_output: hidden_error_output(
+                    &call_id,
+                    "This image model does not accept input images; use generate.",
+                ),
+            });
+        }
+        Some(max) if selected_ids.len() > max => {
+            return Ok(HiddenCallResult::Invalid {
+                internal_output: hidden_error_output(
+                    &call_id,
+                    &format!("This image model accepts at most {max} input_image_refs per call."),
+                ),
+            });
+        }
+        _ => {}
+    }
     if action == "edit" && selected_ids.is_empty() {
         return Ok(HiddenCallResult::Invalid {
             internal_output: hidden_error_output(
@@ -1396,6 +1419,14 @@ fn base64_decoded_len(value: &str) -> u64 {
         .take_while(|byte| **byte == b'=')
         .count();
     ((value.len() / 4) * 3).saturating_sub(padding) as u64
+}
+
+fn max_input_references(image_spec: &HostedImageGenerationSpec) -> Option<usize> {
+    image_spec
+        .limits
+        .get("max_input_references")
+        .and_then(Value::as_u64)
+        .map(|max| usize::try_from(max).unwrap_or(usize::MAX))
 }
 
 fn selected_reference_ids(
@@ -2827,6 +2858,80 @@ mod tests {
                 .code,
             "response_body_too_large"
         );
+    }
+
+    fn image_spec_with_references(count: usize, max_refs: u64) -> HostedImageGenerationSpec {
+        let mut image_spec = test_image_spec("http://127.0.0.1:1/images");
+        image_spec.resolved_references = (0..count)
+            .map(|index| {
+                json!({"id": format!("file_{index}"), "image_url": "data:image/png;base64,c291cmNl"})
+            })
+            .collect();
+        image_spec.limits = json!({"max_input_references": max_refs});
+        image_spec
+    }
+
+    async fn hidden_call_error(image_spec: &HostedImageGenerationSpec, arguments: Value) -> String {
+        let call = json!({
+            "type": "function_call",
+            "call_id": "call_refs",
+            "name": HIDDEN_TOOL,
+            "arguments": arguments.to_string()
+        });
+        let result = execute_hidden_call(&call, image_spec, 0, None)
+            .await
+            .unwrap();
+        let HiddenCallResult::Invalid { internal_output } = result else {
+            panic!("the call must be returned to the main model for correction");
+        };
+        internal_output["output"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn hidden_edit_call_selects_at_most_the_route_reference_limit() {
+        let image_spec = image_spec_with_references(7, 5);
+        let references = ImageReferenceAliases::from_spec(&image_spec);
+        let schema = hidden_function_tool(HIDDEN_TOOL, &image_spec, &references);
+        assert_eq!(
+            schema["parameters"]["properties"]["action"]["enum"],
+            json!(["generate", "edit"])
+        );
+        assert_eq!(
+            schema["parameters"]["properties"]["input_image_refs"]["maxItems"],
+            5
+        );
+
+        let refs = (1..=6)
+            .map(|index| format!("img_{index}"))
+            .collect::<Vec<_>>();
+        let output = hidden_call_error(
+            &image_spec,
+            json!({"prompt": "Combine them", "action": "edit", "input_image_refs": refs}),
+        )
+        .await;
+        assert!(output.contains("at most 5 input_image_refs"));
+    }
+
+    #[tokio::test]
+    async fn hidden_tool_offers_only_generate_when_the_route_takes_no_references() {
+        let image_spec = image_spec_with_references(2, 0);
+        let references = ImageReferenceAliases::from_spec(&image_spec);
+        let schema = hidden_function_tool(HIDDEN_TOOL, &image_spec, &references);
+        assert_eq!(
+            schema["parameters"]["properties"]["action"]["enum"],
+            json!(["generate"])
+        );
+        assert_eq!(
+            schema["parameters"]["properties"]["input_image_refs"]["maxItems"],
+            0
+        );
+
+        let output = hidden_call_error(
+            &image_spec,
+            json!({"prompt": "Edit it", "action": "edit", "input_image_refs": ["img_1"]}),
+        )
+        .await;
+        assert!(output.contains("does not accept input images"));
     }
 
     #[test]

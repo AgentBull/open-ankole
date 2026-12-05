@@ -45,6 +45,9 @@ defmodule DingTalkOpenAPI.Stream.Client do
   @open_path "/v1.0/gateway/connections/open"
   @user_agent "dingtalk_openapi-elixir/0.1"
   @reconnect_cap_s 60
+  @default_ping_interval_ms :timer.seconds(30)
+  @default_max_missed_pongs 3
+  @default_upgrade_timeout_ms :timer.seconds(15)
 
   defstruct client: nil,
             dispatcher: nil,
@@ -56,6 +59,12 @@ defmodule DingTalkOpenAPI.Stream.Client do
             request_ref: nil,
             reconnect_attempt: 0,
             reconnect_timer: nil,
+            ping_interval_ms: @default_ping_interval_ms,
+            ping_timer: nil,
+            missed_pongs: 0,
+            max_missed_pongs: @default_max_missed_pongs,
+            upgrade_timeout_ms: @default_upgrade_timeout_ms,
+            upgrade_timer: nil,
             dispatch_tasks: %{},
             upgrade_buffer: <<>>,
             upgrade_status: nil,
@@ -97,7 +106,10 @@ defmodule DingTalkOpenAPI.Stream.Client do
       dispatcher: dispatcher,
       subscriptions: subscriptions(opts, dispatcher),
       task_supervisor: Keyword.get(opts, :task_supervisor, DingTalkOpenAPI.EventTaskSupervisor),
-      auto_reconnect: Keyword.get(opts, :auto_reconnect, true)
+      auto_reconnect: Keyword.get(opts, :auto_reconnect, true),
+      ping_interval_ms: Keyword.get(opts, :ping_interval_ms, @default_ping_interval_ms),
+      upgrade_timeout_ms: Keyword.get(opts, :upgrade_timeout_ms, @default_upgrade_timeout_ms),
+      max_missed_pongs: Keyword.get(opts, :max_missed_pongs, @default_max_missed_pongs)
     }
 
     send(self(), :connect)
@@ -127,11 +139,37 @@ defmodule DingTalkOpenAPI.Stream.Client do
     end
   end
 
-  def handle_info(:reconnect, state) do
-    state = clear_reconnect_timer(state)
+  def handle_info({:timeout, ref, :reconnect}, %{reconnect_timer: ref} = state) do
     send(self(), :connect)
-    {:noreply, state}
+    {:noreply, %{state | reconnect_timer: nil}}
   end
+
+  def handle_info({:timeout, ref, :ping}, %{ping_timer: ref, status: :connected} = state) do
+    state = %{state | ping_timer: nil}
+
+    if state.missed_pongs >= state.max_missed_pongs do
+      Logger.warning("dingtalk_openapi Stream pong timeout missed_pongs=#{state.missed_pongs}")
+
+      state
+      |> drop_conn()
+      |> maybe_schedule_reconnect(:ping_timeout)
+    else
+      state = %{state | missed_pongs: state.missed_pongs + 1}
+      state = send_ws_frame({:ping, ""}, state)
+      {:noreply, schedule_ping(state)}
+    end
+  end
+
+  def handle_info({:timeout, ref, :upgrade}, %{upgrade_timer: ref, status: :upgrading} = state) do
+    Logger.warning("dingtalk_openapi Stream upgrade timeout")
+
+    state
+    |> drop_conn()
+    |> maybe_schedule_reconnect(:upgrade_timeout)
+  end
+
+  def handle_info({:timeout, _ref, timer}, state) when timer in [:ping, :reconnect, :upgrade],
+    do: {:noreply, state}
 
   def handle_info({:shutdown_socket, reason}, state), do: {:stop, {:shutdown, reason}, state}
 
@@ -197,7 +235,11 @@ defmodule DingTalkOpenAPI.Stream.Client do
   defp connect(state) do
     with {:ok, endpoint, ticket} <- register_connection(state),
          {:ok, scheme, host, port, path} <- parse_url(connect_url(endpoint, ticket)),
-         {:ok, conn} <- Mint.HTTP.connect(http_scheme(scheme), host, port, protocols: [:http1]),
+         {:ok, conn} <-
+           Mint.HTTP.connect(http_scheme(scheme), host, port,
+             protocols: [:http1],
+             transport_opts: [keepalive: true]
+           ),
          {:ok, conn, ref} <-
            Mint.WebSocket.upgrade(scheme, conn, path, [{"user-agent", @user_agent}]) do
       emit([:connect], %{duration_ms: 0}, %{host: host})
@@ -211,6 +253,7 @@ defmodule DingTalkOpenAPI.Stream.Client do
          | conn: conn,
            request_ref: ref,
            status: :upgrading,
+           upgrade_timer: start_timer(:upgrade, state.upgrade_timeout_ms),
            reconnect_timer: nil
        }}
     else
@@ -297,16 +340,19 @@ defmodule DingTalkOpenAPI.Stream.Client do
            state.upgrade_headers
          ) do
       {:ok, conn, websocket} ->
+        if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
+
         state = %{
           state
           | conn: conn,
             websocket: websocket,
             status: :connected,
+            upgrade_timer: nil,
             reconnect_attempt: 0
         }
 
         state = decode_buffered_upgrade_data(state)
-        handle_responses(rest, state)
+        handle_responses(rest, schedule_ping(state))
 
       {:error, conn, reason} ->
         state = %{state | conn: conn} |> drop_conn()
@@ -333,7 +379,9 @@ defmodule DingTalkOpenAPI.Stream.Client do
   defp decode_ws_data(data, state) do
     case Mint.WebSocket.decode(state.websocket, data) do
       {:ok, websocket, frames} ->
-        Enum.reduce(frames, %{state | websocket: websocket}, &handle_frame/2)
+        missed_pongs = if frames == [], do: state.missed_pongs, else: 0
+        state = %{state | websocket: websocket, missed_pongs: missed_pongs}
+        Enum.reduce(frames, state, &handle_frame/2)
 
       {:error, websocket, reason} ->
         Logger.warning("dingtalk_openapi Stream decode failed: #{inspect(reason)}")
@@ -478,7 +526,7 @@ defmodule DingTalkOpenAPI.Stream.Client do
 
       true ->
         delay = :timer.seconds(backoff_seconds(state.reconnect_attempt))
-        ref = Process.send_after(self(), :reconnect, delay)
+        ref = :erlang.start_timer(delay, self(), :reconnect)
 
         {:schedule,
          %{state | reconnect_attempt: state.reconnect_attempt + 1, reconnect_timer: ref}}
@@ -515,6 +563,8 @@ defmodule DingTalkOpenAPI.Stream.Client do
   end
 
   defp drop_conn(state) do
+    if state.ping_timer, do: Process.cancel_timer(state.ping_timer)
+    if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
     if state.conn, do: Mint.HTTP.close(state.conn)
     Enum.each(Map.keys(state.dispatch_tasks), &Process.demonitor(&1, [:flush]))
 
@@ -523,6 +573,9 @@ defmodule DingTalkOpenAPI.Stream.Client do
       | conn: nil,
         websocket: nil,
         request_ref: nil,
+        ping_timer: nil,
+        upgrade_timer: nil,
+        missed_pongs: 0,
         dispatch_tasks: %{},
         upgrade_buffer: <<>>,
         status: :disconnected
@@ -530,6 +583,16 @@ defmodule DingTalkOpenAPI.Stream.Client do
   end
 
   # --- helpers -------------------------------------------------------------
+
+  defp schedule_ping(%{status: :connected} = state),
+    do: %{state | ping_timer: start_timer(:ping, state.ping_interval_ms)}
+
+  defp schedule_ping(state), do: state
+
+  defp start_timer(kind, ms) when is_integer(ms) and ms > 0,
+    do: :erlang.start_timer(ms, self(), kind)
+
+  defp start_timer(_kind, _ms), do: nil
 
   defp subscriptions(opts, dispatcher) do
     case Keyword.get(opts, :subscriptions) do
@@ -562,7 +625,10 @@ defmodule DingTalkOpenAPI.Stream.Client do
         :subscriptions,
         :auto_reconnect,
         :name,
-        :task_supervisor
+        :task_supervisor,
+        :ping_interval_ms,
+        :upgrade_timeout_ms,
+        :max_missed_pongs
       ])
 
     unless match?(%Client{}, Keyword.fetch!(opts, :client)),

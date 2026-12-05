@@ -1110,9 +1110,8 @@ defmodule Ankole.Plugins.DiscordAdapterTest do
       assert {:ok, first} = preview_update(request)
       assert first.created_source_entry_id == "900"
 
-      assert first.reply_preview_checkpoint["messages"] == [
-               %{"index" => 0, "message_id" => "900"}
-             ]
+      assert [%{"index" => 0, "message_id" => "900"}] =
+               first.reply_preview_checkpoint["messages"]
 
       assert first.reply_preview_checkpoint["adapter"] == "discord"
       assert_received {:discord_request, "POST", "/api/v10/channels/501/messages", post_body}

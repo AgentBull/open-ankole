@@ -184,6 +184,119 @@ defmodule FeishuOpenAPI.WS.ClientTest do
     end
   end
 
+  test "ignores stale ref-tagged timers and resets reconnect_attempt only on open" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, {_address, port}} = :inet.sockname(listener)
+    parent = self()
+
+    server =
+      Task.async(fn ->
+        {:ok, first} = :gen_tcp.accept(listener, 2_000)
+        assert {:ok, _request} = recv_until_headers(first)
+        send(parent, :first_upgrade_requested)
+        assert :gen_tcp.recv(first, 0, 2_000) == {:error, :closed}
+
+        {:ok, second} = :gen_tcp.accept(listener, 3_000)
+        assert {:ok, request} = recv_until_headers(second)
+        send(parent, :second_upgrade_requested)
+        assert_receive :finish_upgrade, 1_000
+        assert {:ok, key} = websocket_key(request)
+        assert :ok = :gen_tcp.send(second, upgrade_response(key))
+        assert {:ok, {0x2, _ping}} = recv_masked_websocket_frame(second)
+        send(parent, :second_upgrade_completed)
+        assert_receive :close, 1_000
+        :gen_tcp.close(second)
+      end)
+
+    client =
+      websocket_client("cli_ws_backoff", port, %{
+        "PingInterval" => 60,
+        "ReconnectInterval" => 0,
+        "ReconnectNonce" => 1
+      })
+
+    pid =
+      start_supervised!(
+        {Client, client: client, dispatcher: Dispatcher.new(), upgrade_timeout_ms: 500}
+      )
+
+    assert_receive :first_upgrade_requested, 1_000
+
+    assert %{status: :upgrading, reconnect_attempt: 0, upgrade_timer: active_timer} =
+             :sys.get_state(pid)
+
+    send(pid, {:timeout, make_ref(), :upgrade})
+    send(pid, {:timeout, make_ref(), :ping})
+    assert %{status: :upgrading, upgrade_timer: ^active_timer} = :sys.get_state(pid)
+
+    assert_receive :second_upgrade_requested, 3_000
+    assert %{status: :upgrading, reconnect_attempt: 1} = :sys.get_state(pid)
+    send(server.pid, :finish_upgrade)
+
+    assert_receive :second_upgrade_completed, 1_000
+    assert %{status: :connected, reconnect_attempt: 0, upgrade_timer: nil} = :sys.get_state(pid)
+    send(server.pid, :close)
+    Task.await(server)
+  end
+
+  test "application pong resets missed-pong count before a silent peer is disconnected" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, {_address, port}} = :inet.sockname(listener)
+    previous = Process.flag(:trap_exit, true)
+    parent = self()
+
+    server =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+        assert {:ok, request} = recv_until_headers(socket)
+        assert {:ok, key} = websocket_key(request)
+        assert :ok = :gen_tcp.send(socket, upgrade_response(key))
+        assert {:ok, {0x2, ping}} = recv_masked_websocket_frame(socket)
+        assert {:ok, frame} = Frame.decode(ping)
+        pong = Frame.encode(%{frame | headers: [{"type", "pong"}]})
+        assert :ok = :gen_tcp.send(socket, websocket_frame(0x2, pong))
+        assert {:ok, {0x2, retry_ping}} = recv_masked_websocket_frame(socket, 2_000)
+        assert {:ok, retry_frame} = Frame.decode(retry_ping)
+        assert Frame.type(retry_frame) == "ping"
+        send(parent, :ping_after_pong)
+        assert :gen_tcp.recv(socket, 0, 2_000) == {:error, :closed}
+      end)
+
+    client = websocket_client("cli_ws_missing_pong", port, %{"PingInterval" => 1})
+
+    {:ok, pid} =
+      Client.start_link(
+        client: client,
+        dispatcher: Dispatcher.new(),
+        auto_reconnect: false,
+        max_missed_pongs: 1
+      )
+
+    try do
+      assert_receive :ping_after_pong, 2_000
+      assert_receive {:EXIT, ^pid, {:shutdown, :ping_timeout}}, 2_000
+      Task.await(server)
+    after
+      Process.flag(:trap_exit, previous)
+    end
+  end
+
+  defp websocket_client(app_id, port, config) do
+    APIClient.new(app_id, "secret",
+      req_options: [
+        plug: fn conn ->
+          Req.Test.json(conn, %{
+            "code" => 0,
+            "data" => %{
+              "URL" => "ws://127.0.0.1:#{port}/ws?service_id=7",
+              "ClientConfig" => config
+            }
+          })
+        end
+      ]
+    )
+  end
+
   defp run_websocket_server(listener, parent) do
     result =
       with {:ok, socket} <- :gen_tcp.accept(listener, 1_000),
@@ -258,8 +371,8 @@ defmodule FeishuOpenAPI.WS.ClientTest do
     ]
   end
 
-  defp recv_masked_websocket_frame(socket) do
-    with {:ok, <<fin_and_opcode, mask_and_length>>} <- :gen_tcp.recv(socket, 2, 1_000),
+  defp recv_masked_websocket_frame(socket, timeout \\ 1_000) do
+    with {:ok, <<fin_and_opcode, mask_and_length>>} <- :gen_tcp.recv(socket, 2, timeout),
          true <- (mask_and_length &&& 0x80) == 0x80,
          {:ok, payload_length} <- websocket_payload_length(socket, mask_and_length &&& 0x7F),
          {:ok, mask} <- :gen_tcp.recv(socket, 4, 1_000),

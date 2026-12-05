@@ -1003,6 +1003,11 @@ replays the current input.
 
 Explicit continuation does not rewrite the caller-selected branch.
 
+For each round that needs a continuation, AIGateway counts the provider
+history items and their encoded bytes. Generated image binaries belong to
+their Artifacts and have their own limits. A completed round with no hosted
+work can finish immediately even when its final output is large.
+
 ## Store the Result before Reporting Completion
 
 The stream stores terminal content before it sends a public terminal event. If
@@ -1058,6 +1063,12 @@ does not match a Provider failure.
 When a caller sends no trigger, the history's token total decides. AIGateway
 owns that total and compacts on its own threshold, so no caller has to watch
 its own context to stay inside it.
+
+AIGateway also plans a checkpoint when the expanded provider history and
+pending input reach 75% of the history item or byte budget. Local compaction
+prefers a safe tail that uses at most half of those limits, leaving room for
+the next round. The summarizer accepts nonempty prose even when the model
+omits the requested Markdown headings.
 
 The `ai_gateway.compaction` AppConfigure value has these fields:
 
@@ -1240,6 +1251,12 @@ boundary fits, the request returns `context_overflow`.
 Uploaded files require `purpose=vision`.
 Generated images can link to the message that produced them.
 
+For a Codex model that accepts only text, the configured vision fallback
+describes the images. The gateway checks access to stored images before
+looking up a description. It can reuse descriptions for the same content,
+fallback model, options and prompt version. For mutable remote URLs each
+turn fetches a fresh description.
+
 The maximum image payload is 50 MiB.
 Stateless generated images expire after 30 days.
 Generated images linked to messages in PostgreSQL do not use that stateless
@@ -1252,6 +1269,12 @@ public `image_generation` tool as a hosted tool, and the main provider sees only
 the hidden function used by that executor. The image provider endpoint catalog
 removes endpoints that cannot satisfy the request. All remaining endpoints stay
 eligible.
+
+The hosted executor makes images from conversation history available as
+`img_N` references. The catalog supplies the largest reference limit among
+eligible endpoints in `limits.max_input_references`. The tool asks the main
+model to narrow an edit that exceeds this limit. A route with zero reference
+capacity offers generation only.
 The public tool rejects `output_compression` unless `output_format` is `jpeg`
 or `webp`. This validation runs before hosted or native execution is selected.
 
@@ -1491,6 +1514,10 @@ exits before its terminal, the SSE response and the WebSocket send one `error`
 event with the `provider_stream_error` code; the WebSocket connection stays
 open for the next request.
 
+During an idle HTTP SSE response, the controller sends a comment every
+15 seconds using the stream's current read credit. It cancels the owner
+when the downstream connection closes.
+
 The Rust kernel sends the `UniversalAIRequest` and converts supported HTTP, SSE,
 and WebSocket responses to one event format. It owns native stream and program
 run identities, resource limits, and cancellation handles, but it does not
@@ -1549,6 +1576,10 @@ required `input` string. It restores the provider function call as a
 also translates stored custom calls and outputs back to Chat messages during
 replay.
 
+The Chat adapter joins streamed tool call fragments by index or by a unique
+call ID. A fragment with neither can continue the only active call. The
+adapter reports a protocol error when it cannot identify the call.
+
 The OpenAI Responses adapter applies the same emulation when the connection
 does not declare `supports_openai_tools`. The upstream space then carries only
 function tools: custom tool declarations, replayed custom calls and outputs,
@@ -1560,8 +1591,10 @@ incrementally. The caller keeps the official Responses contract on both
 directions; the marker that selects the emulation never reaches the upstream
 body.
 
-For Chat providers that return `reasoning_details`, the adapter concatenates
-the streamed detail objects in order and emits one Responses `reasoning` item.
+For Chat providers that return `reasoning_details`, the adapter joins the
+streamed detail objects in order and emits one Responses `reasoning` item.
+It preserves `reasoning_content` in that item separately from `reasoning` and
+replays each under its original field.
 Its AIGateway-owned `encrypted_content` carries the provider state without
 exposing a new public item type. A continuation decodes that item and restores
 the exact detail sequence on the assistant tool-call message. The envelope is
@@ -1600,6 +1633,16 @@ puts the decoded thinking blocks first, and converts each stored function call t
 a `tool_use` block. Visible text and tool calls come from the public items, so a
 turn whose envelope was dropped still replays as a valid tool-calling turn
 without private reasoning.
+
+The Claude provider defaults to Anthropic's top-level ephemeral prompt cache.
+It preserves the caller's explicit `cache_control` on tools, system blocks,
+message content, and tool results. It validates the four-breakpoint limit
+across the full request and requires one-hour breakpoints before five-minute
+breakpoints in wire order. A namespace breakpoint applies to the last tool it
+contains. The provider omits its default when an explicit top-level value is
+present, all four breakpoints are used, or the last cacheable block already has
+a one-hour breakpoint. Tool Search keeps cache metadata with the provider
+declarations while executable tool fingerprints stay independent of caching.
 
 ## Preserve Encrypted Tool Fields at Their Owner
 

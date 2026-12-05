@@ -159,7 +159,12 @@ conversation kind, `chat:write`, `reactions:read`, `reactions:write`,
 Enable Socket Mode, Event Subscriptions, and Interactivity. Socket Mode carries
 Events API and Block Kit interaction payloads over the same outbound WebSocket,
 so the adapter does not need a public Slack request URL. The complete event and
-scope list is in the website Quick start guide.
+scope list is in the website Quick start guide. Socket Mode reconnects if
+Slack stalls before sending its hello or stops answering keepalive pings.
+
+The adapter downloads inbound files up to 25 MiB. It skips files whose
+reported size exceeds that limit and stops downloads that exceed it while
+streaming. It records the attachment and its restriction on the original message.
 
 ## Import People and User Groups
 
@@ -170,6 +175,10 @@ user, but AuthZ still decides whether the person can use OpenAnkole.
 Full sync imports users and user groups. Real-time user and user-group events
 update the same Principal and AuthZ records. If a user-group event omits
 members, the adapter requests the complete member list.
+
+Channel sync preserves work completed before Slack rate-limits the job. The
+job waits for Slack's retry window, up to five pauses of at most five minutes.
+If Slack repeats a pagination cursor, the sync reports the incomplete result.
 
 ## Restart and Recovery
 

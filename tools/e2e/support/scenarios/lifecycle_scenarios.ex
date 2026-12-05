@@ -11,7 +11,7 @@ defmodule Ankole.E2E.Scenarios.Lifecycle do
   import Ankole.E2E.WaitHelpers,
     only: [
       deadline: 1,
-      wait_for_actor_event_dead_letter: 3,
+      wait_for_actor_event_dead_letter: 4,
       wait_for_actor_event_completed: 3,
       wait_for_completed_final_reply: 3,
       wait_for_turn_status: 4,
@@ -22,8 +22,8 @@ defmodule Ankole.E2E.Scenarios.Lifecycle do
   alias Ankole.AIGateway.Schemas.Conversation
   alias Ankole.AIGateway.Schemas.Message
   alias Ankole.SignalsGateway.ActorEvent
+  alias Ankole.SignalsGateway.ActorRuntime
   alias Ankole.Repo
-  alias Ankole.SignalsGateway
   alias Ankole.SignalsGateway.OutboxEntry
   alias Ankole.SignalsGateway.Entry
 
@@ -57,7 +57,12 @@ defmodule Ankole.E2E.Scenarios.Lifecycle do
              wait_for_turn_status(container, input.id, "failed", deadline(45_000))
 
     assert {:ok, %ActorEvent{input_state: "dead_letter", dead_letter_at: %DateTime{}}} =
-             wait_for_actor_event_dead_letter(container, input.id, deadline(5_000))
+             wait_for_actor_event_dead_letter(
+               container,
+               input.id,
+               deadline(45_000),
+               input.available_at
+             )
 
     expected_notice =
       Ankole.I18n.t("signals_gateway.reply.dead_letter", %{"ref" => input.id})
@@ -775,8 +780,19 @@ defmodule Ankole.E2E.Scenarios.Lifecycle do
       "om_daily_reset_seed_1"
     )
 
-    reset_at = DateTime.add(seed_input.available_at, 2, :second)
-    reset_event = append_session_reset_due!(agent.uid, seed_input.session_id, reset_at)
+    reset_at = DateTime.add(DateTime.utc_now(:microsecond), 1, :second)
+
+    assert {:ok, %{actor_events: reset_events}} =
+             ActorRuntime.enqueue_daily_session_resets(reset_at,
+               now: reset_at,
+               timezone: "Etc/UTC"
+             )
+
+    assert %ActorEvent{} =
+             reset_event =
+             Enum.find(reset_events, fn event ->
+               event.agent_uid == agent.uid and event.session_id == seed_input.session_id
+             end)
 
     assert {:ok,
             %{
@@ -828,41 +844,5 @@ defmodule Ankole.E2E.Scenarios.Lifecycle do
     )
 
     %{seed: seed_message, after: after_message}
-  end
-
-  defp append_session_reset_due!(agent_uid, session_id, %DateTime{} = now) do
-    source_event_id = "session.reset_due:chaos:#{Ecto.UUID.generate()}"
-
-    assert {:ok, reset_event} =
-             SignalsGateway.append_actor_event(%{
-               agent_uid: agent_uid,
-               binding_name: "control-plane:session-lifecycle",
-               session_id: session_id,
-               source_event_id: source_event_id,
-               type: "session.reset_due",
-               available_at: now,
-               payload: %{
-                 "specversion" => "1.0",
-                 "id" => source_event_id,
-                 "source" => "control-plane://lark-chaos/session-reset",
-                 "time" => DateTime.to_iso8601(now),
-                 "type" => "session.reset_due",
-                 "data" => %{
-                   "session" => %{
-                     "agent_uid" => agent_uid,
-                     "session_id" => session_id,
-                     "binding_name" => "control-plane:session-lifecycle"
-                   },
-                   "reset" => %{
-                     "kind" => "daily",
-                     "boundary_at" => DateTime.to_iso8601(now),
-                     "timezone" => "Etc/UTC",
-                     "local_time" => "04:30"
-                   }
-                 }
-               }
-             })
-
-    reset_event
   end
 end

@@ -6,6 +6,7 @@ defmodule Ankole.Plugins.TelegramAdapter.Inbound do
   alias Ankole.{Logging, Principals, Repo, WorkerFiles}
   alias Ankole.Plugins.MapHelpers
   alias Ankole.Plugins.TelegramAdapter.Client
+  alias Ankole.Plugins.TelegramAdapter.Outbox
   alias Ankole.Plugins.UTF16Text
   alias Ankole.SignalsGateway.{AdapterContext, Entry, Ingress}
   alias Ankole.SignalsGateway.ReplyActionToken
@@ -92,17 +93,18 @@ defmodule Ankole.Plugins.TelegramAdapter.Inbound do
 
       entity_projection = project_entities(text, entities, bot, consumer)
       text = visible_text(text, entity_projection, message)
+      reply_message = real_reply_to_message(message)
 
       explicit =
-        channel_kind == :im_dm or entity_projection.explicit? or reply_to_bot?(message, bot.id)
+        channel_kind == :im_dm or entity_projection.explicit? or
+          reply_to_bot?(reply_message, bot.id)
 
       {:ok,
        %{
          source_event_id: Integer.to_string(update_id),
          signal_channel_id: signal_channel_id,
          source_entry_id: Integer.to_string(message_id),
-         reply_to_source_entry_id:
-           nested_integer_text(message, ["reply_to_message", "message_id"]),
+         reply_to_source_entry_id: reply_message && integer_text(reply_message["message_id"]),
          provider_thread_id: signal_channel_id,
          channel: %{
            kind: channel_kind,
@@ -472,7 +474,8 @@ defmodule Ankole.Plugins.TelegramAdapter.Inbound do
       "kind" => kind,
       "name" => name,
       "mimetype" => mimetype,
-      "size" => media["file_size"]
+      "size" => media["file_size"],
+      "duration" => if(is_integer(media["duration"]), do: media["duration"] * 1_000)
     }
     |> MapHelpers.compact_map()
     |> enforce_download_limit()
@@ -613,10 +616,29 @@ defmodule Ankole.Plugins.TelegramAdapter.Inbound do
       is_nil(container["sender_business_bot"]) and is_nil(container["via_bot"])
   end
 
-  defp reply_to_bot?(message, bot_id) do
-    reply_from = get_in(message, ["reply_to_message", "from"])
-    is_map(reply_from) and integer_text(reply_from["id"]) == to_string(bot_id)
+  defp reply_to_bot?(%{"from" => %{} = reply_from}, bot_id),
+    do: integer_text(reply_from["id"]) == to_string(bot_id)
+
+  defp reply_to_bot?(_reply, _bot_id), do: false
+
+  defp real_reply_to_message(%{"reply_to_message" => %{} = reply} = message) do
+    if synthetic_forum_topic_reply?(message, reply), do: nil, else: reply
   end
+
+  defp real_reply_to_message(_message), do: nil
+
+  defp synthetic_forum_topic_reply?(_message, %{"forum_topic_created" => %{}}), do: true
+
+  defp synthetic_forum_topic_reply?(%{"is_topic_message" => true} = message, reply) do
+    with {:ok, thread_id} <- Outbox.integer_value(message["message_thread_id"]),
+         {:ok, reply_id} <- Outbox.integer_value(reply["message_id"]) do
+      thread_id == reply_id
+    else
+      _invalid_id -> false
+    end
+  end
+
+  defp synthetic_forum_topic_reply?(_message, _reply), do: false
 
   defp bot_mention?(value, username) when is_binary(value) and is_binary(username),
     do: String.downcase(value) == "@#{String.downcase(username)}"
@@ -733,7 +755,6 @@ defmodule Ankole.Plugins.TelegramAdapter.Inbound do
 
   defp unix_time(_value), do: nil
 
-  defp nested_integer_text(map, path), do: map |> get_in(path) |> integer_text()
   defp numeric_metric(value) when is_integer(value) and value >= 0, do: value
   defp numeric_metric(_value), do: 0
   defp integer_text(value) when is_integer(value), do: Integer.to_string(value)

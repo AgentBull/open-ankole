@@ -112,6 +112,99 @@ defmodule Ankole.Brain.ClaimsTest do
       assert duplicate.id == second.id
     end
 
+    test "time-expired facts (valid_until in past) stay lifecycle-active for forget but are excluded from dedup and access",
+         %{human: human} do
+      past = DateTime.add(DateTime.utc_now(:microsecond), -3600, :second)
+      future = DateTime.add(DateTime.utc_now(:microsecond), 3600, :second)
+
+      {:ok, %{status: :inserted, claim: expired_valid_until}} =
+        Claims.write_fact(
+          fact_attrs(%{
+            claim: "Acme quarterly pricing promo ended",
+            valid_from: DateTime.add(past, -3600, :second),
+            valid_until: past
+          }),
+          human.uid,
+          embed: false
+        )
+
+      {:ok, %{status: :inserted, claim: fresh}} =
+        Claims.write_fact(
+          fact_attrs(%{
+            claim: "Acme quarterly pricing promo ended",
+            valid_from: DateTime.utc_now(:microsecond),
+            valid_until: future
+          }),
+          human.uid,
+          embed: false
+        )
+
+      assert fresh.id != expired_valid_until.id
+
+      {:ok, access} = Ankole.Brain.Access.for_querier(human.uid)
+
+      visible_ids =
+        Claim
+        |> where([claim], claim.id in ^[expired_valid_until.id, fresh.id])
+        |> Ankole.Brain.Access.filter_claims(access)
+        |> Ankole.Brain.Access.filter_current_claims()
+        |> Repo.all()
+        |> Enum.map(& &1.id)
+
+      assert visible_ids == [fresh.id]
+
+      assert {:ok, _} =
+               Ankole.Brain.Forget.forget_claim(expired_valid_until.id, "outdated", human.uid)
+
+      assert Repo.get!(Claim, expired_valid_until.id).expired_at != nil
+    end
+
+    test "exact text deduplicates when no semantic embedding is available", %{human: human} do
+      assert {:ok, %{status: :inserted, claim: first}} =
+               Claims.write_fact(
+                 fact_attrs(%{claim: "Acme raised a Series B round"}),
+                 human.uid,
+                 embed: false
+               )
+
+      assert {:ok, %{status: :duplicate, claim: duplicate}} =
+               Claims.write_fact(
+                 fact_attrs(%{claim: "Acme raised  a series B round"}),
+                 human.uid,
+                 embed: false
+               )
+
+      assert duplicate.id == first.id
+    end
+
+    test "keeps contradictory wording and different numbers despite equivalent vectors", %{
+      human: human
+    } do
+      vector = Pgvector.new([1.0 | List.duplicate(0.0, 4095)])
+
+      for {{first_text, second_text}, case_number} <-
+            Enum.with_index([
+              {"Acme shipping is approved", "Acme shipping is rejected"},
+              {"Acme ships on Friday", "Acme does not ship on Friday"},
+              {"Acme charge is 10%", "Acme charge is 12%"}
+            ]) do
+        embedding = {vector, "model-#{case_number}"}
+
+        assert {:ok, %{status: :inserted, claim: first}} =
+                 Claims.write_fact(fact_attrs(%{claim: first_text}), human.uid,
+                   embedding: embedding
+                 )
+
+        assert {:ok, %{status: :inserted, claim: second}} =
+                 Claims.write_fact(fact_attrs(%{claim: second_text}), human.uid,
+                   embedding: embedding
+                 )
+
+        assert first.id != second.id
+        assert Repo.get!(Claim, first.id).expired_at == nil
+      end
+    end
+
     test "remembers a current assertion after the matching fact's validity ends", %{human: human} do
       vector = Pgvector.new([1.0 | List.duplicate(0.0, 4095)])
       embedding = {vector, "model-a"}

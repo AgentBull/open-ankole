@@ -10,7 +10,7 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
 
   Paging runs on two axes: a 14KB source budget (20480-byte content cap with
   headroom for the status line and thought block) and the platform's rule that
-  a stream must finish within 10 minutes of opening — an unsealed tail past 9
+  a stream must finish within 10 minutes of opening — an unsealed tail past 5
   minutes is frozen at its last written source, sealed, and the chain
   continues on a new stream message. PostgreSQL owns the durable page ledger
   (stream id, byte-exact source slice, opened-at, sealed flag); sealed pages
@@ -46,7 +46,7 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
   @checkpoint_version 1
   @page_budget_bytes 14_000
   # Seal an open page before the platform's 10-minute stream-finish deadline.
-  @page_age_limit_seconds 9 * 60
+  @page_age_limit_seconds 5 * 60
   # Self-limit tail refreshes against the 30-messages-per-minute conversation
   # budget (whether stream refreshes count is smoke-test pending).
   @min_refresh_interval_ms 2_500
@@ -110,16 +110,42 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
                      repaint?
                    ) do
                 {:error, :answer_rewrite_after_rollover = reason} ->
-                  mark_degraded(event, checkpoint, presentation, request, reason)
-                  degrade(event, config, presentation, checkpoint, request, final?, reason)
+                  checkpoint = degraded_checkpoint(checkpoint, presentation, request, reason)
+
+                  persist_degrade(
+                    event,
+                    config,
+                    presentation,
+                    checkpoint,
+                    request,
+                    final?,
+                    reason
+                  )
+
+                {:error, {:respond_fallback, error, partial_records}} ->
+                  checkpoint =
+                    checkpoint
+                    |> merge_sealed_pages(partial_records)
+                    |> degraded_checkpoint(presentation, request, error.reason)
+
+                  persist_degrade(
+                    event,
+                    config,
+                    presentation,
+                    checkpoint,
+                    request,
+                    final?,
+                    error.reason
+                  )
 
                 other ->
                   other
               end
 
             :no_anchor ->
-              mark_degraded(event, checkpoint, presentation, request, :no_reply_anchor)
-              degrade(event, config, presentation, checkpoint, request, final?, :no_reply_anchor)
+              reason = :no_reply_anchor
+              checkpoint = degraded_checkpoint(checkpoint, presentation, request, reason)
+              persist_degrade(event, config, presentation, checkpoint, request, final?, reason)
           end
       end
     end
@@ -153,11 +179,27 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
     end
   end
 
-  defp mark_degraded(event, checkpoint, presentation, request, reason) do
+  defp degraded_checkpoint(checkpoint, presentation, request, reason) do
     checkpoint
     |> Map.merge(%{"degraded" => true, "degraded_reason" => to_string(reason)})
     |> merge_common(presentation, request, true)
-    |> then(&Actors.put_reply_preview_checkpoint(event.id, &1))
+  end
+
+  defp persist_degrade(event, config, presentation, checkpoint, request, final?, reason) do
+    with {:ok, _event} <- Actors.put_reply_preview_checkpoint(event.id, checkpoint) do
+      degrade(event, config, presentation, checkpoint, request, final?, reason)
+    end
+  end
+
+  defp merge_sealed_pages(checkpoint, partial_records) do
+    pages =
+      partial_records
+      |> Enum.filter(&(&1["sealed"] == true))
+      |> Enum.reduce(ledger_by_index(checkpoint), &Map.put(&2, &1["index"], &1))
+      |> Map.values()
+      |> Enum.sort_by(& &1["index"])
+
+    Map.put(checkpoint, "pages", pages)
   end
 
   # stream path
@@ -193,6 +235,17 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
       with {:ok, _event} <- Actors.put_reply_preview_checkpoint(event.id, checkpoint) do
         {:ok, delivery_result(event, page_records, checkpoint)}
       end
+    else
+      {:error, %Error{} = error, partial_records} ->
+        if Error.respond_fallback?(error),
+          do: {:error, {:respond_fallback, error, partial_records}},
+          else: {:error, error}
+
+      {:error, reason, _partial_records} ->
+        {:error, reason}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -326,13 +379,13 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
            {:ok, [record | records], next_fence_state(fence_open?, page.source),
             wrote? or write_action == :write}}
 
-        {:error, _reason} = error ->
-          {:halt, error}
+        {:error, reason} ->
+          {:halt, {:error, reason, records}}
       end
     end)
     |> case do
       {:ok, records, _fence_open?, wrote?} -> {:ok, Enum.reverse(records), wrote?}
-      {:error, _reason} = error -> error
+      {:error, _reason, _records} = error -> error
     end
   end
 
@@ -569,17 +622,16 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
   # proactive send path requires the user to have messaged the bot before; a
   # locked conversation surfaces as an operator-visible provider error.
   defp plain_text_delivery(event, config, presentation, checkpoint, request) do
-    text =
-      presentation
-      |> ReplyPresentation.fallback_text()
-      |> Markdown.to_wecom()
-      |> blank_to_space()
-
-    chunks = text |> Markdown.split(@page_budget_bytes) |> Markdown.display_chunks()
+    chunks = plain_text_chunks(presentation, checkpoint)
     ledger = plain_chunk_ledger(checkpoint)
 
     with {:ok, client} <- bot_client(config),
          {:ok, delivery} <- Outbox.resolve_delivery(event.signal_channel_id) do
+      delivery =
+        if checkpoint["degraded_reason"] in ["req_id_expired", "stream_expired"],
+          do: %{delivery | respond_req_id: nil},
+          else: delivery
+
       {records, failure} = deliver_plain_chunks(client, delivery, chunks, ledger)
 
       checkpoint =
@@ -587,7 +639,7 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
         |> Map.merge(%{
           "degraded" => true,
           "plain_chunks" => records,
-          "streaming_state" => "closed"
+          "streaming_state" => if(failure, do: "open", else: "closed")
         })
         |> merge_common(presentation, request, true)
 
@@ -609,35 +661,66 @@ defmodule Ankole.Plugins.WeComAdapter.AIStream do
     end
   end
 
+  defp plain_text_chunks(presentation, checkpoint) do
+    prefix =
+      checkpoint
+      |> ledger_by_index()
+      |> Map.values()
+      |> Enum.filter(&(&1["sealed"] == true))
+      |> Enum.sort_by(& &1["index"])
+      |> Enum.map_join("", & &1["source"])
+
+    source = answer_source(presentation, true)
+
+    if prefix != "" and String.starts_with?(source, prefix) do
+      remainder = String.replace_prefix(source, prefix, "")
+
+      if String.trim(remainder) == "" do
+        []
+      else
+        {chunks, _fence_open?} =
+          remainder
+          |> Markdown.to_wecom()
+          |> Markdown.split(@page_budget_bytes)
+          |> Enum.map_reduce(Markdown.fence_open?(prefix), fn chunk, fence_open? ->
+            {Markdown.display_chunk(chunk, fence_open?), next_fence_state(fence_open?, chunk)}
+          end)
+
+        chunks
+      end
+    else
+      presentation
+      |> ReplyPresentation.fallback_text()
+      |> Markdown.to_wecom()
+      |> blank_to_space()
+      |> Markdown.split(@page_budget_bytes)
+      |> Markdown.display_chunks()
+    end
+  end
+
   defp deliver_plain_chunks(client, delivery, chunks, ledger) do
     chunks
     |> Enum.with_index()
-    |> Enum.reduce_while({[], nil}, fn {chunk, index}, {records, nil} ->
+    |> Enum.reduce_while({[], nil, delivery}, fn {chunk, index},
+                                                 {records, nil, current_delivery} ->
       case Map.get(ledger, index) do
         %{"source" => ^chunk} = record ->
-          {:cont, {[record | records], nil}}
+          {:cont, {[record | records], nil, current_delivery}}
 
         _missing_or_changed ->
-          result =
-            case delivery do
-              %{respond_req_id: req_id} when is_binary(req_id) ->
-                Bot.reply_markdown(client, req_id, chunk)
-
-              _proactive ->
-                Bot.send_markdown(client, delivery.chat_target, delivery.chat_type, chunk)
-            end
+          {result, next_delivery} = Outbox.send_markdown_step(client, current_delivery, chunk)
 
           case result do
             {:ok, _ack} ->
               record = %{"index" => index, "source" => chunk}
-              {:cont, {[record | records], nil}}
+              {:cont, {[record | records], nil, next_delivery}}
 
             {:error, _reason} = error ->
-              {:halt, {records, error}}
+              {:halt, {records, error, next_delivery}}
           end
       end
     end)
-    |> then(fn {records, failure} -> {Enum.reverse(records), failure} end)
+    |> then(fn {records, failure, _delivery} -> {Enum.reverse(records), failure} end)
   end
 
   defp plain_chunk_ledger(checkpoint) do

@@ -1238,14 +1238,27 @@ defmodule Ankole.AIGateway.ResponseItems do
 
   defp enclosing_program_executable?(
          ledger,
-         %{"caller" => %{"type" => "program", "caller_id" => caller_id}}
+         %{"caller" => %{"type" => "program", "caller_id" => caller_id}} = item
        ) do
-    ledger
-    |> call_for_pair({:program, caller_id})
-    |> executable_call?()
+    case Map.get(ledger.calls, {:program, caller_id}) do
+      %{item: program_item, index: program_index} ->
+        executable_call?(program_item) and
+          not Map.has_key?(ledger.outputs, {:program, caller_id}) and
+          program_precedes_item?(ledger, item, program_index)
+
+      nil ->
+        false
+    end
   end
 
   defp enclosing_program_executable?(_ledger, _item), do: true
+
+  defp program_precedes_item?(ledger, item, program_index) do
+    case Map.get(ledger.calls, pair_key(item)) do
+      %{index: item_index} -> program_index < item_index
+      nil -> true
+    end
+  end
 
   defp completed_status?(item), do: Map.get(item, "status") in [nil, "completed"]
 

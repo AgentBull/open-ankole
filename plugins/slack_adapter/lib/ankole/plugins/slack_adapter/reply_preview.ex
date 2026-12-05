@@ -29,7 +29,7 @@ defmodule Ankole.Plugins.SlackAdapter.ReplyPreview do
   @impl Ankole.SignalsGateway.ReplyPreviewAdapter
   def finalize(%Request{} = request) do
     case ChunkedMessagePreview.reconcile(%{request | mode: :terminal}, __MODULE__, "slack") do
-      {:error, :slack_partial_delivery} -> :unknown
+      {:error, reason} when reason in [:slack_partial_delivery, :slack_send_uncertain] -> :unknown
       result -> ErrorPolicy.normalize_delivery_result(result)
     end
   end
@@ -54,23 +54,31 @@ defmodule Ankole.Plugins.SlackAdapter.ReplyPreview do
     with {:ok, config} <- Config.validate_chat_config(request.config),
          client <- Config.client(config),
          {:ok, blocks} <- BlockKit.render(%{"reply_presentation" => presentation}) do
-      {:ok, normalized_chunks(blocks), {client, presentation}, nil}
+      chunks =
+        blocks
+        |> normalized_chunks()
+        |> Enum.with_index()
+        |> Enum.map(fn {blocks, index} ->
+          %{"blocks" => blocks, "text" => fallback_text(presentation, index)}
+        end)
+
+      {:ok, chunks, client, request.actor_event.provider_thread_id}
     end
   end
 
   @impl Ankole.Plugins.ChunkedMessagePreview
   def upsert_message(
-        {client, presentation},
+        client,
         event,
         %{"message_id" => message_id},
-        blocks,
+        %{"blocks" => blocks, "text" => text} = chunk,
         index
       )
       when is_binary(message_id) do
     body = %{
       "channel" => channel_id(event.signal_channel_id),
       "ts" => message_id,
-      "text" => fallback_text(presentation, index),
+      "text" => text,
       "blocks" => blocks
     }
 
@@ -79,18 +87,18 @@ defmodule Ankole.Plugins.SlackAdapter.ReplyPreview do
         {:ok, message_record(index, message_id), response, response_thread_id(event, response)}
 
       {:error, %Error{reason: "message_not_found"}} ->
-        post_message(client, event, blocks, presentation, index)
+        post_message(client, event, chunk, index)
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  def upsert_message({client, presentation}, event, _missing, blocks, index),
-    do: post_message(client, event, blocks, presentation, index)
+  def upsert_message(client, event, _missing, chunk, index),
+    do: post_message(client, event, chunk, index)
 
   @impl Ankole.Plugins.ChunkedMessagePreview
-  def delete_message({client, _presentation}, event, %{"message_id" => message_id}) do
+  def delete_message(client, event, %{"message_id" => message_id}) do
     body = %{"channel" => channel_id(event.signal_channel_id), "ts" => message_id}
 
     case SlackOpenAPI.post(client, "chat.delete", body: body) do
@@ -105,13 +113,19 @@ defmodule Ankole.Plugins.SlackAdapter.ReplyPreview do
       when stage in [:checkpoint, :source_entry],
       do: :slack_partial_delivery
 
-  def classify_error(_reason, :upsert, true), do: :slack_partial_delivery
+  def classify_error(reason, :upsert, true) do
+    case ErrorPolicy.normalize_delivery_result({:error, reason}) do
+      {:error, {:reply_delivery, :retryable, _detail}} -> reason
+      _other -> :slack_partial_delivery
+    end
+  end
+
   def classify_error(reason, _stage, _changed?), do: reason
 
-  defp post_message(client, event, blocks, presentation, index) do
+  defp post_message(client, event, %{"blocks" => blocks, "text" => text}, index) do
     body = %{
       "channel" => channel_id(event.signal_channel_id),
-      "text" => fallback_text(presentation, index),
+      "text" => text,
       "blocks" => blocks
     }
 
@@ -128,8 +142,14 @@ defmodule Ankole.Plugins.SlackAdapter.ReplyPreview do
       {:ok, %{"ts" => message_id} = response} when is_binary(message_id) ->
         {:ok, message_record(index, message_id), response, response_thread_id(event, response)}
 
-      {:ok, response} ->
-        {:error, {:slack_message_id_missing, response}}
+      {:ok, _response} ->
+        {:error, :slack_send_uncertain}
+
+      {:error, %Error{reason: :transport}} ->
+        {:error, :slack_send_uncertain}
+
+      {:error, %Error{status: status}} when is_integer(status) and status >= 500 ->
+        {:error, :slack_send_uncertain}
 
       {:error, reason} ->
         {:error, reason}

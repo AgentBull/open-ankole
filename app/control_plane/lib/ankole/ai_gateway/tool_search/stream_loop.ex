@@ -69,16 +69,28 @@ defmodule Ankole.AIGateway.ToolSearch.StreamLoop do
   of their share of the item limit and their share of the byte limit.
   """
   @spec provider_history_usage([map()]) :: float()
-  def provider_history_usage(items) when is_list(items) do
-    count = length(items)
+  def provider_history_usage(items) when is_list(items),
+    do: provider_history_usage(length(items), provider_history_bytes(items))
 
-    bytes =
-      case json_items_size(items) do
-        {:ok, item_bytes} -> json_array_size(count, item_bytes)
-        {:error, _reason} -> 0
-      end
+  @doc """
+  Returns the share of the provider-history limits that `count` items of
+  `item_bytes` encoded bytes use, as `provider_history_usage/1` measures them.
+  """
+  @spec provider_history_usage(non_neg_integer(), non_neg_integer()) :: float()
+  def provider_history_usage(count, item_bytes) do
+    max(
+      count / @max_provider_history_items,
+      json_array_size(count, item_bytes) / @max_provider_history_bytes
+    )
+  end
 
-    max(count / @max_provider_history_items, bytes / @max_provider_history_bytes)
+  @doc "Returns the encoded bytes that `items` add to a loop's provider history."
+  @spec provider_history_bytes([map()]) :: non_neg_integer()
+  def provider_history_bytes(items) when is_list(items) do
+    case json_items_size(items) do
+      {:ok, bytes} -> bytes
+      {:error, _reason} -> 0
+    end
   end
 
   @doc "Returns whether this loop executes built-in effects inside AIGateway."
@@ -280,16 +292,6 @@ defmodule Ankole.AIGateway.ToolSearch.StreamLoop do
     loop = accumulate_usage(loop, response)
     output = terminal_output(loop, response)
 
-    case remember_provider_items(loop, output) do
-      {:ok, loop} ->
-        intercept_remembered_terminal(loop, event_type, output)
-
-      {:error, reason} ->
-        {:finalize, rewrite_items(loop, output), [], mark_incomplete(loop, reason_code(reason))}
-    end
-  end
-
-  defp intercept_remembered_terminal(loop, event_type, output) do
     search_calls =
       if loop.plan.execution == :server,
         do: Enum.filter(output, &ToolSearch.search_call_item?(loop.plan, &1)),
@@ -315,7 +317,8 @@ defmodule Ankole.AIGateway.ToolSearch.StreamLoop do
         # Program bindings are frozen before Tool Search can load anything in
         # this terminal. One program therefore cannot gain capabilities based
         # on provider item ordering.
-        with {:ok, programs} <- PTC.build_jobs(loop.plan.ptc, program_calls),
+        with {:ok, loop} <- remember_provider_items(loop, output),
+             {:ok, programs} <- PTC.build_jobs(loop.plan.ptc, program_calls),
              {:ok, brain_jobs} <- Brain.build_jobs(loop.plan.brain, brain_calls),
              {:ok, parsed_search_calls} <- validate_search_calls(loop.plan, search_calls),
              {:ok, loop, executed_searches} <-
@@ -710,12 +713,18 @@ defmodule Ankole.AIGateway.ToolSearch.StreamLoop do
 
   defp json_items_size(items) do
     Enum.reduce_while(items, {:ok, 0}, fn item, {:ok, bytes} ->
-      case Ankole.JSON.encode(item) do
+      case item |> history_budget_item() |> Ankole.JSON.encode() do
         {:ok, encoded} -> {:cont, {:ok, bytes + byte_size(encoded)}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
+
+  # The image Artifact path owns the binary bytes and its transfer limits.
+  defp history_budget_item(%{"type" => "image_generation_call"} = item),
+    do: Map.drop(item, ["result", "partial_images"])
+
+  defp history_budget_item(item), do: item
 
   defp json_array_size(0, _item_bytes), do: 2
   defp json_array_size(count, item_bytes), do: item_bytes + count + 1

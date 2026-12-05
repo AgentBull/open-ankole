@@ -103,4 +103,34 @@ defmodule Ankole.Brain.ExpertsTest do
 
     assert for_outsider.calibration.resolved_count == 2
   end
+
+  test "freshness scoring halves the recency weight at the 62-day half-life", context do
+    %{principal: stale_expert} = human_fixture()
+    stale_holder = "people/" <> stale_expert.uid
+    stale_valid_from = DateTime.add(DateTime.utc_now(:microsecond), -62, :day)
+
+    {:ok, _fact} =
+      Claims.write_fact(
+        %{
+          object_slug: "concepts/quantum-sensing",
+          claim: "Quantum sensing market halves noise floor every decade",
+          kind: "fact",
+          holder: stale_holder,
+          audience_scope: "world",
+          notability: "high",
+          confidence: 0.8,
+          valid_from: stale_valid_from,
+          provenance: "test"
+        },
+        stale_expert.uid
+      )
+
+    assert {:ok, [fresh, stale]} =
+             Experts.who_knows(context.querier.uid, "quantum sensing market")
+
+    assert fresh.holder == context.holder
+    assert stale.holder == stale_holder
+    assert_in_delta fresh.score, 2.0, 0.01
+    assert_in_delta stale.score, 1.5, 0.01
+  end
 end

@@ -37,8 +37,9 @@ defmodule Ankole.Brain.Recall do
   @salience_strength 0.15
   @rerank_timeout_ms 5_000
   @max_chunks_per_page 2
+  @claim_budget_share 0.40
+  @hnsw_max_scan_tuples 10_000
   @retrieved_throttle_seconds 300
-  @ln2 :math.log(2)
 
   @type disclosure :: Ankole.Brain.Access.disclosure()
 
@@ -66,11 +67,11 @@ defmodule Ankole.Brain.Recall do
            {:ok, neighborhood} <- entity_neighborhood(params[:entity], visibility) do
         query_vector = query_embedding(query)
 
-        claims = claim_arm(access, visibility, query, query_vector, limit, neighborhood)
-        chunks = chunk_arm(access, visibility, query, query_vector, limit, neighborhood)
+        claims =
+          claim_arm(access, visibility, query, query_vector, limit, neighborhood, disclosure)
 
-        claims = Access.filter_disclosable(claims, & &1.audience_scope, disclosure)
-        chunks = Access.filter_disclosable(chunks, & &1.chunk.audience_scope, disclosure)
+        chunks =
+          chunk_arm(access, visibility, query, query_vector, limit, neighborhood, disclosure)
 
         {claim_payload, chunk_payload, sanitized_count} =
           assemble(claims, chunks, budget)
@@ -89,7 +90,7 @@ defmodule Ankole.Brain.Recall do
 
   # Claim arm
 
-  defp claim_arm(access, visibility, query, query_vector, limit, neighborhood) do
+  defp claim_arm(access, visibility, query, query_vector, limit, neighborhood, disclosure) do
     candidate_limit = min(limit * 2, 100)
 
     base =
@@ -127,6 +128,7 @@ defmodule Ankole.Brain.Recall do
     fused_ids
     |> Enum.map(&Map.get(rows, &1))
     |> Enum.reject(&is_nil/1)
+    |> Access.filter_disclosable(& &1.audience_scope, disclosure)
     |> Enum.map(fn claim ->
       effective_confidence =
         case claim.claim_type do
@@ -134,21 +136,21 @@ defmodule Ankole.Brain.Recall do
           "take" -> claim.weight
         end
 
-      %{claim: claim, score: Map.fetch!(fused_scores, claim.id) * max(effective_confidence, 0.05)}
+      %{
+        claim: claim,
+        effective_confidence: max(effective_confidence, 0.05),
+        score: Map.fetch!(fused_scores, claim.id)
+      }
     end)
+    |> maybe_rerank(query, &claim_rerank_text(&1.claim))
+    |> Enum.map(fn hit -> %{hit | score: hit.score * hit.effective_confidence} end)
     |> Enum.sort_by(& &1.score, :desc)
-    |> Enum.map(fn %{claim: claim} ->
-      Map.merge(
-        %{audience_scope: claim.audience_scope},
-        %{claim: claim}
-      )
-    end)
   end
 
   @doc """
   Effective confidence of one Fact under time decay: the stored value never
-  changes, ranking multiplies `confidence * exp(-age_days / halflife)` with
-  the halflife of the fact kind from `brain.forgetting`.
+  changes, ranking multiplies it by `halflife_decay/2` with the halflife of the
+  fact kind from `brain.forgetting`.
   """
   @spec effective_confidence(Claim.t(), map(), DateTime.t()) :: float()
   def effective_confidence(%Claim{claim_type: "fact"} = claim, forgetting, now) do
@@ -163,9 +165,16 @@ defmodule Ankole.Brain.Recall do
     cond do
       claim.expired_at != nil -> 0.0
       claim.valid_until != nil and DateTime.compare(now, claim.valid_until) == :gt -> 0.0
-      true -> min(max(claim.confidence * :math.exp(-age_days / halflife), 0.0), 1.0)
+      true -> min(max(claim.confidence * halflife_decay(age_days, halflife), 0.0), 1.0)
     end
   end
+
+  @doc "The weight left after exponential decay, halving after each half-life."
+  @spec halflife_decay(number(), number()) :: float()
+  def halflife_decay(age_days, halflife_days)
+      when is_number(age_days) and age_days >= 0 and is_number(halflife_days) and
+             halflife_days > 0,
+      do: :math.pow(0.5, age_days / halflife_days)
 
   defp halflife_days(kind, forgetting) do
     key =
@@ -182,7 +191,7 @@ defmodule Ankole.Brain.Recall do
 
   # Chunk arm
 
-  defp chunk_arm(access, visibility, query, query_vector, limit, neighborhood) do
+  defp chunk_arm(access, visibility, query, query_vector, limit, neighborhood, disclosure) do
     candidate_limit = min(limit * 2, 100)
 
     base =
@@ -226,9 +235,10 @@ defmodule Ankole.Brain.Recall do
       end)
 
     hits
+    |> Access.filter_disclosable(& &1.chunk.audience_scope, disclosure)
     |> apply_adjacency_boost(visibility)
     |> apply_recency_and_salience()
-    |> maybe_rerank(query)
+    |> maybe_rerank(query, & &1.chunk.chunk_text)
     |> Enum.sort_by(& &1.score, :desc)
   end
 
@@ -252,7 +262,7 @@ defmodule Ankole.Brain.Recall do
       )
       |> limit(^ann_limit)
       |> select([row], row.id)
-      |> Repo.all()
+      |> hnsw_iterative_all()
 
     schema =
       case kind do
@@ -268,6 +278,20 @@ defmodule Ankole.Brain.Recall do
       |> select([row], row.id)
 
     Repo.all(exact_query)
+  end
+
+  defp hnsw_iterative_all(query) do
+    {:ok, rows} =
+      Repo.transact(fn repo ->
+        repo.query!(
+          "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), set_config('hnsw.max_scan_tuples', $1, true)",
+          [Integer.to_string(@hnsw_max_scan_tuples)]
+        )
+
+        {:ok, repo.all(query)}
+      end)
+
+    rows
   end
 
   # The kernel returns each id with its real fused score: an id both routes
@@ -355,7 +379,7 @@ defmodule Ankole.Brain.Recall do
   defp recency_factor(%Object{} = object, today) do
     date = object.effective_date || DateTime.to_date(object.updated_at)
     age_days = max(Date.diff(today, date), 0)
-    1.0 + 0.5 * :math.exp(-@ln2 * age_days / @recency_halflife_days)
+    1.0 + 0.5 * halflife_decay(age_days, @recency_halflife_days)
   end
 
   defp salience_factor(%Object{emotional_weight: weight}, take_count) do
@@ -365,13 +389,15 @@ defmodule Ankole.Brain.Recall do
 
   # Cross-encoder rerank over the fused candidates when a rerank model is
   # configured; a timeout or failure keeps the fusion order (fail open).
-  defp maybe_rerank(hits, query) do
+  defp maybe_rerank([], _query, _text_fn), do: []
+
+  defp maybe_rerank(hits, query, text_fn) do
     case Config.rerank_model() do
       nil ->
         hits
 
       model ->
-        documents = Enum.map(hits, & &1.chunk.chunk_text)
+        documents = Enum.map(hits, text_fn)
 
         # The task is linked, so an exception inside the gateway call must
         # not escape it: fail open means a raise degrades to the fusion
@@ -414,75 +440,103 @@ defmodule Ankole.Brain.Recall do
     end
   end
 
-  # Assembly
+  defp claim_rerank_text(claim) do
+    case claim.context do
+      context when is_binary(context) and context != "" -> "#{claim.claim} (#{context})"
+      _ -> claim.claim
+    end
+  end
 
-  # Claims take the budget first; chunks fill the remainder with at most two
-  # chunks per page.
   defp assemble(claims, chunks, budget) do
-    {claim_payload, used_tokens, sanitized_claims} =
-      Enum.reduce_while(claims, {[], 0, 0}, fn %{claim: claim}, {acc, used, sanitized} ->
-        {text, matched} = Sanitize.sanitize(claim.claim)
-        tokens = Chunker.estimate_tokens(text)
+    empty = %{claims: [], chunks: [], sanitized_count: 0}
+    available = max(budget - payload_tokens(empty), 0)
+    claim_budget = if chunks == [], do: available, else: floor(available * @claim_budget_share)
+    claim_payloads = Enum.map(claims, &claim_payload/1)
 
-        if used + tokens > budget do
-          {:halt, {acc, used, sanitized}}
-        else
-          payload = %{
-            id: claim.id,
-            claim_type: claim.claim_type,
-            claim: text,
-            kind: claim.kind,
-            holder: claim.holder,
-            confidence: claim.confidence,
-            weight: claim.weight,
-            notability: claim.notability,
-            valid_from: claim.valid_from,
-            valid_until: claim.valid_until,
-            since_date: claim.since_date,
-            until_date: claim.until_date,
-            object_slug: claim.object_slug,
-            signal_gateway_channel_id: claim.signal_gateway_channel_id,
-            provenance: claim.provenance,
-            audience_scope: claim.audience_scope
-          }
+    {first_claims, left} = pack_entries([], claim_budget, claim_payloads)
+    claims_used = claim_budget - left
 
-          {:cont, {[payload | acc], used + tokens, sanitized + sanitized_count(matched)}}
-        end
+    {chunk_payloads, left} =
+      pack_entries([], available - claims_used, chunk_payloads(chunks))
+
+    claim_payloads = backfill_claims(first_claims, left, claim_payloads)
+    sanitized = Enum.sum_by(claim_payloads ++ chunk_payloads, &elem(&1, 1))
+    {Enum.map(claim_payloads, &elem(&1, 0)), Enum.map(chunk_payloads, &elem(&1, 0)), sanitized}
+  end
+
+  defp backfill_claims(claims, remaining, _payloads) when remaining <= 0, do: claims
+
+  defp backfill_claims(claims, remaining, payloads) do
+    included = MapSet.new(claims, fn {claim, _sanitized} -> claim.id end)
+    overflow = Enum.reject(payloads, fn {claim, _} -> MapSet.member?(included, claim.id) end)
+    {all, _left} = pack_entries(claims, remaining, overflow)
+    all
+  end
+
+  defp pack_entries(existing, remaining, entries) do
+    {accepted, left} =
+      Enum.reduce(entries, {Enum.reverse(existing), remaining}, fn {payload, _} = entry,
+                                                                   {acc, left} ->
+        cost = payload_tokens(payload) + if(acc == [], do: 0, else: 1)
+        if cost <= left, do: {[entry | acc], left - cost}, else: {acc, left}
       end)
 
-    {chunk_payload, _used, sanitized_chunks, _per_page} =
-      Enum.reduce_while(chunks, {[], used_tokens, 0, %{}}, fn hit,
-                                                              {acc, used, sanitized, per_page} ->
-        slug = hit.object.slug
+    {Enum.reverse(accepted), left}
+  end
 
-        if Map.get(per_page, slug, 0) >= @max_chunks_per_page do
-          {:cont, {acc, used, sanitized, per_page}}
-        else
-          {text, matched} = Sanitize.sanitize(hit.chunk.chunk_text)
-          tokens = Chunker.estimate_tokens(text)
+  defp payload_tokens(value),
+    do: value |> Ankole.JSON.plain() |> Ankole.JSON.encode!() |> Chunker.estimate_tokens()
 
-          if used + tokens > budget do
-            {:halt, {acc, used, sanitized, per_page}}
-          else
-            payload = %{
-              object_slug: slug,
-              title: hit.object.title,
-              type: hit.object.type,
-              chunk_index: hit.chunk.chunk_index,
-              content_kind: hit.chunk.content_kind,
-              text: text,
-              audience_scope: hit.chunk.audience_scope
-            }
+  defp claim_payload(%{claim: claim}) do
+    {text, matched} = Sanitize.sanitize(claim.claim)
 
-            {:cont,
-             {[payload | acc], used + tokens, sanitized + sanitized_count(matched),
-              Map.update(per_page, slug, 1, &(&1 + 1))}}
-          end
-        end
-      end)
+    payload = %{
+      id: claim.id,
+      claim_type: claim.claim_type,
+      claim: text,
+      kind: claim.kind,
+      holder: claim.holder,
+      confidence: claim.confidence,
+      weight: claim.weight,
+      notability: claim.notability,
+      valid_from: claim.valid_from,
+      valid_until: claim.valid_until,
+      since_date: claim.since_date,
+      until_date: claim.until_date,
+      object_slug: claim.object_slug,
+      signal_gateway_channel_id: claim.signal_gateway_channel_id,
+      provenance: claim.provenance,
+      audience_scope: claim.audience_scope
+    }
 
-    {Enum.reverse(claim_payload), Enum.reverse(chunk_payload),
-     sanitized_claims + sanitized_chunks}
+    {payload, sanitized_count(matched)}
+  end
+
+  defp chunk_payloads(hits) do
+    hits
+    |> Enum.reduce({[], %{}}, fn hit, {acc, counts} ->
+      slug = hit.object.slug
+
+      if Map.get(counts, slug, 0) >= @max_chunks_per_page do
+        {acc, counts}
+      else
+        {text, matched} = Sanitize.sanitize(hit.chunk.chunk_text)
+
+        payload = %{
+          object_slug: slug,
+          title: hit.object.title,
+          type: hit.object.type,
+          chunk_index: hit.chunk.chunk_index,
+          content_kind: hit.chunk.content_kind,
+          text: text,
+          audience_scope: hit.chunk.audience_scope
+        }
+
+        {[{payload, sanitized_count(matched)} | acc], Map.update(counts, slug, 1, &(&1 + 1))}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
   end
 
   defp sanitized_count([]), do: 0

@@ -54,6 +54,7 @@ defmodule Ankole.Application do
         {Phoenix.PubSub, name: Ankole.PubSub},
         Ankole.IdentityProviders.LocalPassword.RetryGuard,
         Ankole.AIGateway.CredentialPool,
+        Ankole.AIGateway.CodexVision.Cache,
         {Task.Supervisor, name: Ankole.AIGateway.ProgramTaskSupervisor, max_children: 4},
         {Task.Supervisor, name: Ankole.AIGateway.BrainTaskSupervisor, max_children: 64},
         {Task.Supervisor,

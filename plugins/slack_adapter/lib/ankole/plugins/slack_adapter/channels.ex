@@ -18,7 +18,10 @@ defmodule Ankole.Plugins.SlackAdapter.Channels do
     Projection
   }
 
-  alias SlackOpenAPI.{Event, Pagination}
+  alias SlackOpenAPI.{Error, Event, Pagination}
+
+  @max_rate_limit_snoozes 5
+  @max_snooze_seconds 300
 
   @event_types [
     "member_joined_channel",
@@ -113,6 +116,21 @@ defmodule Ankole.Plugins.SlackAdapter.Channels do
   end
 
   def maybe_enqueue_missing_channel_refresh(_consumer, _input), do: :ok
+
+  @spec rate_limit_job_result(Error.t(), Oban.Job.t()) ::
+          {:snooze, pos_integer()} | {:error, Error.t()}
+  def rate_limit_job_result(
+        %Error{reason: :rate_limited, retry_after: seconds} = error,
+        %Oban.Job{} = job
+      ) do
+    snooze_count = max((job.attempt || 1) - 1, get_in(job.meta || %{}, ["snooze_count"]) || 0)
+
+    if snooze_count < @max_rate_limit_snoozes do
+      {:snooze, min(max(seconds || 1, 1), @max_snooze_seconds)}
+    else
+      {:error, error}
+    end
+  end
 
   @spec sync_binding(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
   def sync_binding(agent_uid, binding_name) do
@@ -258,7 +276,8 @@ defmodule Ankole.Plugins.SlackAdapter.Channels do
 
     Pagination.stream(client, "users.conversations",
       query: [types: "public_channel,private_channel,mpim,im", exclude_archived: true, limit: 200],
-      items: ["channels"]
+      items: ["channels"],
+      on_rate_limit: :return
     )
     |> collect_items()
   end
@@ -276,7 +295,11 @@ defmodule Ankole.Plugins.SlackAdapter.Channels do
   defp list_bot_ids(config) do
     client = Config.client(config)
 
-    Pagination.stream(client, "users.list", query: [limit: 200], items: ["members"])
+    Pagination.stream(client, "users.list",
+      query: [limit: 200],
+      items: ["members"],
+      on_rate_limit: :return
+    )
     |> collect_items()
     |> case do
       {:ok, users} ->
@@ -297,7 +320,8 @@ defmodule Ankole.Plugins.SlackAdapter.Channels do
 
     Pagination.stream(client, "conversations.members",
       query: [channel: channel_id, limit: 200],
-      items: ["members"]
+      items: ["members"],
+      on_rate_limit: :return
     )
     |> collect_items()
   end

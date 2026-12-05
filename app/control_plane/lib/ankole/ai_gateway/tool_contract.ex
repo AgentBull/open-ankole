@@ -34,6 +34,8 @@ defmodule Ankole.AIGateway.ToolContract do
       :output_schema,
       :strict,
       :search_text,
+      :cache_control,
+      :namespace_cache_control,
       :allowed_callers,
       :deferred?,
       :codec
@@ -52,6 +54,8 @@ defmodule Ankole.AIGateway.ToolContract do
             output_schema: map() | nil,
             strict: boolean() | nil,
             search_text: String.t() | nil,
+            cache_control: term(),
+            namespace_cache_control: term(),
             allowed_callers: [String.t()],
             deferred?: boolean(),
             codec: codec()
@@ -129,18 +133,22 @@ defmodule Ankole.AIGateway.ToolContract do
 
             case Map.get(entries, key) do
               nil ->
-                container = %{
-                  "type" => "namespace",
-                  "name" => namespace,
-                  "description" => effective_namespace_description(descriptor),
-                  "tools" => [response_leaf_spec(descriptor)]
-                }
+                container =
+                  %{
+                    "type" => "namespace",
+                    "name" => namespace,
+                    "description" => effective_namespace_description(descriptor),
+                    "tools" => [response_leaf_spec(descriptor)]
+                  }
+                  |> Ankole.Attrs.maybe_put("cache_control", descriptor.namespace_cache_control)
 
                 {[key | order_rev], Map.put(entries, key, container)}
 
               container ->
                 updated =
-                  Map.update!(container, "tools", &(&1 ++ [response_leaf_spec(descriptor)]))
+                  container
+                  |> Map.update!("tools", &(&1 ++ [response_leaf_spec(descriptor)]))
+                  |> maybe_put_missing("cache_control", descriptor.namespace_cache_control)
 
                 {order_rev, Map.put(entries, key, updated)}
             end
@@ -190,6 +198,13 @@ defmodule Ankole.AIGateway.ToolContract do
     |> Ankole.Attrs.maybe_put("format", descriptor.format)
     |> maybe_put_provider_output_schema(descriptor)
     |> Ankole.Attrs.maybe_put("strict", descriptor.strict)
+    |> Ankole.Attrs.maybe_put("cache_control", descriptor.cache_control)
+  end
+
+  defp maybe_put_missing(map, _key, nil), do: map
+
+  defp maybe_put_missing(map, key, value) do
+    if Map.has_key?(map, key), do: map, else: Map.put(map, key, value)
   end
 
   @doc """
@@ -246,18 +261,22 @@ defmodule Ankole.AIGateway.ToolContract do
   end
 
   @doc """
-  Decodes one tool result for program replay.
+  Decodes one stored tool result into the value a replayed program receives.
 
   Undeclared outputs remain byte-for-byte text. A declared `output_schema`
-  opts into JSON decoding. The schema remains an opaque upstream contract:
-  MCP or another tool owner validates it, while replay only needs the decoded
-  JSON value and the frozen schema fingerprint.
+  opts into JSON decoding. When a stored binary cannot be decoded, the program
+  receives `%{"error" => output, "code" => "non_json_output"}` for that child
+  instead of losing the entire replay. The tool owner validates the schema.
   """
-  @spec decode_output(Descriptor.t(), term()) :: {:ok, term()} | {:error, term()}
-  def decode_output(%Descriptor{output_schema: nil}, output), do: {:ok, output}
+  @spec decode_output(Descriptor.t(), term()) :: {:ok, term()}
+  def decode_output(%Descriptor{output_schema: %{}}, output) when is_binary(output) do
+    case Ankole.JSON.decode(output) do
+      {:ok, decoded} -> {:ok, decoded}
+      {:error, _reason} -> {:ok, %{"error" => output, "code" => "non_json_output"}}
+    end
+  end
 
-  def decode_output(%Descriptor{output_schema: %{}} = descriptor, output),
-    do: decode_declared_json(output, qualified_name(descriptor))
+  def decode_output(%Descriptor{}, output), do: {:ok, output}
 
   defp normalize_specs(specs) do
     specs
@@ -275,14 +294,20 @@ defmodule Ankole.AIGateway.ToolContract do
          {:ok, tools} <- required_tool_list(namespace, name),
          {:ok, description} <- optional_binary(namespace, "description", name),
          {:ok, deferred?} <- deferred(namespace, false, name) do
-      normalize_namespace_children(tools, name, description, deferred?)
+      normalize_namespace_children(
+        tools,
+        name,
+        description,
+        deferred?,
+        namespace["cache_control"]
+      )
     end
   end
 
   defp normalize_spec(%{} = spec) do
     case {Map.get(spec, "namespace"), Map.get(spec, "namespace_description")} do
       {nil, nil} ->
-        with {:ok, descriptor} <- normalize_leaf(spec, nil, nil, false) do
+        with {:ok, descriptor} <- normalize_leaf(spec, nil, nil, false, nil) do
           {:ok, [descriptor]}
         end
 
@@ -290,7 +315,7 @@ defmodule Ankole.AIGateway.ToolContract do
       when is_binary(namespace) and namespace != "" and
              (is_nil(description) or is_binary(description)) ->
         with {:ok, namespace} <- validate_name(namespace, :namespace),
-             {:ok, descriptor} <- normalize_leaf(spec, namespace, description, false) do
+             {:ok, descriptor} <- normalize_leaf(spec, namespace, description, false, nil) do
           {:ok, [descriptor]}
         end
 
@@ -302,7 +327,13 @@ defmodule Ankole.AIGateway.ToolContract do
   defp normalize_spec(other),
     do: {:error, {:invalid_tool_contract, {:tool_must_be_an_object, other}}}
 
-  defp normalize_namespace_children(tools, namespace, description, inherited_deferred?) do
+  defp normalize_namespace_children(
+         tools,
+         namespace,
+         description,
+         inherited_deferred?,
+         namespace_cache_control
+       ) do
     tools
     |> Enum.reduce_while({:ok, []}, fn
       %{"type" => "namespace"}, _acc ->
@@ -313,7 +344,8 @@ defmodule Ankole.AIGateway.ToolContract do
                child,
                namespace,
                description,
-               inherited_deferred?
+               inherited_deferred?,
+               namespace_cache_control
              ) do
           {:ok, descriptor} -> {:cont, {:ok, [descriptor | reversed]}}
           {:error, reason} -> {:halt, {:error, reason}}
@@ -366,7 +398,8 @@ defmodule Ankole.AIGateway.ToolContract do
          spec,
          namespace,
          namespace_description,
-         inherited_deferred?
+         inherited_deferred?,
+         namespace_cache_control
        ) do
     with {:ok, type} <- supported_type(spec),
          {:ok, name} <- required_name(spec, :tool),
@@ -393,6 +426,8 @@ defmodule Ankole.AIGateway.ToolContract do
          output_schema: output_schema,
          strict: strict,
          search_text: search_text,
+         cache_control: Map.get(spec, "cache_control"),
+         namespace_cache_control: namespace_cache_control,
          allowed_callers: callers,
          deferred?: deferred?,
          codec: codec(type)
@@ -625,6 +660,12 @@ defmodule Ankole.AIGateway.ToolContract do
   end
 
   defp compatible_loaded_projection?(descriptor, known) do
+    descriptor = %{
+      descriptor
+      | cache_control: known.cache_control,
+        namespace_cache_control: known.namespace_cache_control
+    }
+
     descriptor == known or
       (is_nil(descriptor.search_text) and
          canonical_projection_snapshot(descriptor) == canonical_projection_snapshot(known))
@@ -714,18 +755,9 @@ defmodule Ankole.AIGateway.ToolContract do
   defp canonical_term(list) when is_list(list), do: Enum.map(list, &canonical_term/1)
   defp canonical_term(value), do: value
 
-  defp decode_declared_json(output, _name) when not is_binary(output), do: {:ok, output}
-
-  defp decode_declared_json(output, name) do
-    case Ankole.JSON.decode(output) do
-      {:ok, decoded} -> {:ok, decoded}
-      {:error, reason} -> {:error, {:invalid_tool_output_json, name, reason}}
-    end
-  end
-
   # OpenAI function tools can declare `output_schema` for PTC. Custom tools
   # cannot. Keep the schema in the frozen local descriptor so program replay
-  # can decode and validate the result, but do not send it on the provider's
+  # can decode the result, but do not send it on the provider's
   # custom-tool declaration.
   defp maybe_put_provider_output_schema(map, %Descriptor{type: "function"} = descriptor),
     do: Ankole.Attrs.maybe_put(map, "output_schema", descriptor.output_schema)

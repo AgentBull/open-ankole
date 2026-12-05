@@ -362,6 +362,104 @@ defmodule Ankole.Brain.RecallTest do
            ]
   end
 
+  test "caps claim_arm at 40% when chunks fill remaining budget and backfills unused budget with overflow claims",
+       ctx do
+    [large_chunk_object | _] =
+      for n <- 1..4 do
+        {:ok, object} =
+          Objects.create_object(
+            %{
+              slug: "concepts/copper-smelting-#{n}",
+              type: "note",
+              title: "Copper Smelting #{n}",
+              body: String.duplicate("Copper smelting furnace throughput calibration #{n}. ", 25)
+            },
+            :system
+          )
+
+        object
+      end
+
+    for idx <- 1..6 do
+      assert {:ok, _} =
+               Claims.write_fact(
+                 %{
+                   object_slug: large_chunk_object.slug,
+                   audience_scope: "world",
+                   claim: "Copper smelting furnace protocol #{idx}",
+                   kind: "fact",
+                   holder: "world",
+                   notability: "high",
+                   confidence: 0.9,
+                   valid_from: DateTime.utc_now(:microsecond),
+                   provenance: String.duplicate("Furnace spec #{idx} ", 90)
+                 },
+                 ctx.agent.uid,
+                 embed: false
+               )
+    end
+
+    assert {:ok, large_chunk_recall} =
+             Recall.recall(ctx.member.uid, %{query: "copper smelting", budget_tokens: 1_200})
+
+    assert large_chunk_recall.chunks != []
+    assert response_tokens(large_chunk_recall) <= 1_200
+
+    large_claims_tokens =
+      response_tokens(%{claims: large_chunk_recall.claims, chunks: [], sanitized_count: 0})
+
+    assert large_claims_tokens <= floor(1_200 * 0.40) + 16
+
+    {:ok, small_chunk_object} =
+      Objects.create_object(
+        %{
+          slug: "concepts/zirconium-assay",
+          type: "note",
+          title: "Zirconium Assay",
+          body: "Zirconium assay short baseline note."
+        },
+        :system
+      )
+
+    for idx <- 1..12 do
+      assert {:ok, _} =
+               Claims.write_fact(
+                 %{
+                   object_slug: small_chunk_object.slug,
+                   audience_scope: "world",
+                   claim: "Zirconium assay rule #{idx}",
+                   kind: "fact",
+                   holder: "world",
+                   notability: "high",
+                   confidence: 0.9,
+                   valid_from: DateTime.utc_now(:microsecond),
+                   provenance: String.duplicate("Zirconium spec #{idx} ", 35)
+                 },
+                 ctx.agent.uid,
+                 embed: false
+               )
+    end
+
+    assert {:ok, backfilled} =
+             Recall.recall(ctx.member.uid, %{query: "zirconium assay", budget_tokens: 1_200})
+
+    assert backfilled.chunks != []
+    assert response_tokens(backfilled) <= 1_200
+
+    backfilled_claims_tokens =
+      response_tokens(%{claims: backfilled.claims, chunks: [], sanitized_count: 0})
+
+    assert backfilled_claims_tokens > floor(1_200 * 0.40)
+    assert length(backfilled.claims) >= 2
+  end
+
+  defp response_tokens(result),
+    do:
+      result
+      |> Ankole.JSON.plain()
+      |> Ankole.JSON.encode!()
+      |> Ankole.Brain.Chunker.estimate_tokens()
+
   defp insert_channel! do
     now = DateTime.utc_now(:microsecond)
 
