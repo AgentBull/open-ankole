@@ -1,4 +1,4 @@
-import { defineCommand } from '@crustjs/core'
+import { defineCommand } from 'crustjs'
 import { isRecord, type JsonObject as JSONObject } from '@agentbull/active-support'
 import { Transform } from 'node:stream'
 import build from 'pino-pretty'

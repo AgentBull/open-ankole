@@ -1,5 +1,5 @@
-import { Crust } from '@crustjs/core'
-import { didYouMean, help } from '@crustjs/extensions'
+import { Crust, CrustError, defineExtension } from 'crustjs'
+import { didYouMean, help, renderHelp } from 'crustjs/extensions'
 import { analyzeCommand } from './commands/analyze'
 import { agentComputerTestCommand } from './commands/agent-computer-test'
 import { appDBCommand } from './commands/app-db'
@@ -22,8 +22,15 @@ if (rawArgv[0] === 'generate' || rawArgv[0] === 'g') {
   process.exit(0)
 }
 
+// Kit prints unknown commands with their parent's help on stdout, like explicit help.
+const commandHelp = defineExtension('ankole:command-help').onError((error, { stdout }) => {
+  if (!(error instanceof CrustError && error.is('COMMAND_NOT_FOUND'))) return
+  const { parentCommand, commandPath } = error.details
+  return async () => stdout(`${error.message}\n\n${await renderHelp(parentCommand, commandPath, { output: stdout })}`)
+})
+
 const app = new Crust('bun kit', { description: 'Ankole Agent repository development toolkit.' })
-  .extend(didYouMean({ mode: 'help' }), help())
+  .extend(didYouMean(), help(), commandHelp)
   .add(
     isCICommand(),
     isDevCommand(),
