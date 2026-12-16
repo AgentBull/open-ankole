@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { defineCommand } from '@crustjs/core'
+import { defineCommand } from 'crustjs'
 
 import { resolveLocalWorkerImage } from '../local-worker-image'
 import { buildDockerRunArgs, renderContainerBootstrapSpec, type WorkerBootstrapSpec } from '../worker-bootstrap'
@@ -105,19 +105,17 @@ export function agentComputerTestCommand() {
     { description: 'Run Agent Computer package tests in the canonical worker container runtime.' },
     command =>
       command
-        .flags(
-          {
-            name: 'suite',
+        .flags({
+          suite: {
             type: 'string',
             description: 'Test suite to run: unit or integration.',
             default: 'unit'
           },
-          {
-            name: 'image',
+          image: {
             type: 'string',
             description: 'Use an explicit Agent Computer image instead of resolving the current source image.'
           }
-        )
+        })
         .action(({ flags }) => runAgentComputerTests(parseAgentComputerTestSuite(flags.suite), flags.image))
   )
 }

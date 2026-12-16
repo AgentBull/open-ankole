@@ -18,11 +18,8 @@
     "@angular-devkit/core": "^22.2.7",
     "@angular-devkit/schematics": "^22.2.7",
     "@angular-devkit/schematics-cli": "^22.2.7",
-    "@crustjs/core": "^0.5.0",
-    "@crustjs/extensions": "^0.5.0",
-    "@crustjs/style": "0.3.4",
-    "@crustjs/utils": "0.2.0",
     "chalk": "^6.0.1",
+    "crustjs": "^0.9.0",
     "jsonc": "^3.0.0",
     "pino-pretty": "^13.2.0"
   },

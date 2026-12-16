@@ -1,4 +1,4 @@
-import { defineCommand } from '@crustjs/core'
+import { defineCommand } from 'crustjs'
 
 import {
   appRootPath,
@@ -9,32 +9,28 @@ import {
   startComposeServices
 } from '../utils'
 
-const commonDBFlags = [
-  {
-    name: 'name',
+const commonDBFlags = {
+  name: {
     type: 'string',
     description:
       'Database name. Defaults to the database in app/control_plane/.env.local or app/control_plane/.env.development.'
   },
-  {
-    name: 'start-services',
+  'start-services': {
     type: 'boolean',
     description: 'Start the Compose services before the database operation.',
     default: true
   },
-  {
-    name: 'pull',
+  pull: {
     type: 'boolean',
     description: 'Pull the latest service images before starting services.',
     default: true
   },
-  {
-    name: 'wait-timeout',
+  'wait-timeout': {
     type: 'number',
     description: 'Seconds to wait for service health checks.',
     default: 60
   }
-] as const
+} as const
 
 /** Creates the local app database inside the devkit Postgres container. */
 export const createLocalAppDatabase = async (databaseName: string): Promise<void> => {
@@ -106,7 +102,7 @@ export function appDBCommand() {
     command =>
       command.add(
         defineCommand('create', { description: 'Create the app database if it does not already exist.' }, child =>
-          child.flags(...commonDBFlags).action(async ({ flags }) => {
+          child.flags(commonDBFlags).action(async ({ flags }) => {
             const databaseName = resolveAppDatabaseName(flags.name)
             if (flags['start-services']) {
               await startComposeServices({
@@ -119,11 +115,14 @@ export function appDBCommand() {
         ),
         defineCommand('drop', { description: 'Drop the app database.' }, child =>
           child
-            .flags(...commonDBFlags, {
-              name: 'yes',
-              type: 'boolean',
-              description: 'Confirm the destructive drop operation.',
-              default: false
+            .flags({
+              ...commonDBFlags,
+              yes: {
+                type: 'boolean',
+                description: 'Confirm the destructive drop operation.',
+                negatable: true,
+                default: false
+              }
             })
             .action(async ({ flags }) => {
               requireYes('app-db drop', flags.yes)
@@ -140,21 +139,20 @@ export function appDBCommand() {
         ),
         defineCommand('rebuild', { description: 'Drop, create, and migrate the app database.' }, child =>
           child
-            .flags(
+            .flags({
               ...commonDBFlags,
-              {
-                name: 'yes',
+              yes: {
                 type: 'boolean',
                 description: 'Confirm the destructive rebuild operation.',
+                negatable: true,
                 default: false
               },
-              {
-                name: 'migrate',
+              migrate: {
                 type: 'boolean',
                 description: 'Run control-plane Ecto migrations after recreating the database.',
                 default: true
               }
-            )
+            })
             .action(async ({ flags }) => {
               requireYes('app-db rebuild', flags.yes)
 

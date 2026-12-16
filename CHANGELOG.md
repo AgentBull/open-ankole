@@ -1,5 +1,9 @@
 # Changelog
 
+## Version 1.8.2 (2026-12-14)
+
+- `bun kit` now uses Crust 0.9. Invalid command usage exits with status 2 instead of 1. Unknown commands still print suggestions and help on standard output.
+
 ## Version 1.8.1 (2026-12-06)
 
 - Long replies send keepalives while models or tools are quiet. Agents compact long histories sooner, accept summaries without headings, replay completed tool calls, and finish image replies without unnecessary retries. OpenAI-compatible providers retain reasoning and tool call fragments, Claude honors prompt cache directives, and Codex reuses descriptions for images the Agent can access.

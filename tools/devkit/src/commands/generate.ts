@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { chdir } from 'node:process'
 
-import { defineCommand } from '@crustjs/core'
+import { defineCommand } from 'crustjs'
 import chalk from 'chalk'
 
 import { packageRootPath, repoRootPath } from '../utils'
